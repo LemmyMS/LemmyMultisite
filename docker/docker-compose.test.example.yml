@@ -25,7 +25,7 @@ services:
     logging: *default-logging
 
   lemmy:
-    image: ghcr.io/LemmyMS/lemmymultisite-backend:${LEMMY_IMAGE_TAG:-multisite}
+    image: ghcr.io/lemmyms/lemmymultisite-backend:${LEMMY_IMAGE_TAG:-multisite}
     pull_policy: always
     hostname: lemmy-test
     environment:
@@ -47,7 +47,7 @@ services:
     logging: *default-logging
 
   frontend:
-    image: ghcr.io/LemmyMS/lemmyms-ui:${LEMMY_IMAGE_TAG:-multisite}
+    image: ghcr.io/lemmyms/lemmyms-ui:${LEMMY_IMAGE_TAG:-multisite}
     pull_policy: always
     init: true
     logging: *default-logging
