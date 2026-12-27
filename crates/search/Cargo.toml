@@ -1,0 +1,43 @@
+[package]
+name = "lemmy_search"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "lemmy_search"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["chinese", "japanese", "korean", "extra-languages"]
+chinese = ["charabia/chinese"]
+japanese = ["charabia/japanese"]
+korean = ["charabia/korean"]
+hebrew = ["charabia/hebrew"]
+thai = ["charabia/thai"]
+greek = ["charabia/greek"]
+khmer = ["charabia/khmer"]
+extra-languages = [
+  "hebrew",
+  "thai",
+  "greek",
+  "khmer",
+  "charabia/vietnamese",
+  "charabia/swedish-recomposition",
+  "charabia/turkish",
+  "charabia/german-segmentation",
+]
+
+[dependencies]
+charabia = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }

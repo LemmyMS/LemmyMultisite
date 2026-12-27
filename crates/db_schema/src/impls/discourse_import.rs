@@ -10,6 +10,7 @@ use crate::{
     person::{Person, PersonActions, PersonInsertForm},
     post::{Post, PostActions, PostInsertForm, PostLikeForm},
     private_message::{PrivateMessage, PrivateMessageInsertForm},
+    search::SearchDocument,
   },
   traits::Likeable,
 };
@@ -22,6 +23,7 @@ use diesel::{
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use lemmy_db_schema_file::{
   PersonId,
+  enums::SearchObjectType,
   newtypes::{CommentId, LanguageId, LocalSiteId, PostId, PrivateMessageId},
   schema::person,
 };
@@ -30,6 +32,7 @@ use lemmy_diesel_utils::{
   traits::Crud,
 };
 use lemmy_utils::error::{LemmyErrorType, LemmyResult};
+use std::collections::HashMap;
 
 #[derive(QueryableByName, Debug, Clone)]
 pub struct DiscourseImportRun {
@@ -225,6 +228,24 @@ pub async fn create_imported_discussion_topics(
         .bind::<Array<Integer>, _>(&target_ids)
         .execute(conn)
         .await?;
+
+        let target_by_topic: HashMap<&str, i32> = targets
+          .iter()
+          .map(|target| (target.source_topic_id.as_str(), target.target_id))
+          .collect();
+        for topic in topics {
+          if let Some(&target_id) = target_by_topic.get(topic.source_topic_id.as_str()) {
+            SearchDocument::upsert(
+              &mut conn.into(),
+              SearchObjectType::Post,
+              target_id,
+              None,
+              Some(&topic.name),
+              Some(&topic.body),
+            )
+            .await?;
+          }
+        }
         Ok(targets)
       },
     )
@@ -399,6 +420,24 @@ pub async fn create_imported_discussion_comments(
         .bind::<Array<Integer>, _>(&target_ids)
         .execute(conn)
         .await?;
+
+        let target_by_comment: HashMap<&str, i32> = targets
+          .iter()
+          .map(|target| (target.source_id.as_str(), target.target_id))
+          .collect();
+        for comment in comments {
+          if let Some(&target_id) = target_by_comment.get(comment.source_id.as_str()) {
+            SearchDocument::upsert(
+              &mut conn.into(),
+              SearchObjectType::Comment,
+              target_id,
+              None,
+              None,
+              Some(&comment.content),
+            )
+            .await?;
+          }
+        }
         Ok(targets)
       },
     )
@@ -488,6 +527,7 @@ pub async fn create_imported_account(
         .await?;
       let inner_pool = &mut conn.into();
       ensure_local_person_site(inner_pool, local_site_id, person.id).await?;
+      SearchDocument::sync_person(inner_pool, &person).await?;
       let mut local_user_form = local_user_form.clone();
       local_user_form.person_id = person.id;
       let local_user = if local_user_form.password_encrypted.is_some() {
@@ -520,15 +560,16 @@ pub async fn update_imported_person_username(
   conn
     .transaction::<Person, lemmy_utils::error::LemmyError, _>(async |conn| {
       LocalSite::lock_actor_name_changes(conn, local_site_id).await?;
-      diesel::update(
+      let updated = diesel::update(
         person::table
           .find(person_id)
           .filter(person::origin_local_site_id.eq(local_site_id)),
       )
       .set((person::name.eq(name), person::ap_id.eq(ap_id)))
       .get_result::<Person>(conn)
-      .await
-      .map_err(Into::into)
+      .await?;
+      SearchDocument::sync_person(&mut conn.into(), &updated).await?;
+      Ok(updated)
     })
     .await
 }

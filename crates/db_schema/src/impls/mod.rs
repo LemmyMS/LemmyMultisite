@@ -54,6 +54,7 @@ pub mod registration_application;
 pub mod removed_site;
 pub mod screened_ip;
 pub mod secret;
+pub mod search;
 pub mod site;
 pub mod tagline;
 pub mod user_ip_history;

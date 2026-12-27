@@ -13,6 +13,7 @@ use lemmy_api_utils::{
   },
 };
 use lemmy_db_schema::source::comment::Comment;
+use lemmy_db_schema_file::enums::CommentSortType;
 use lemmy_db_views_comment::{CommentSlimView, CommentView, api::GetComments, impls::CommentQuery};
 use lemmy_db_views_local_user::LocalUserView;
 use lemmy_db_views_site::SiteView;
@@ -57,11 +58,15 @@ async fn list_comments_common(
   .await?;
 
   let local_user = local_user_view.as_ref().map(|u| &u.local_user);
-  let sort = Some(comment_sort_type_with_default(
-    data.sort,
-    local_user,
-    &local_site,
-  ));
+  let sort = if data.sort.is_none() && search_term.is_some() {
+    Some(CommentSortType::Relevance)
+  } else {
+    Some(comment_sort_type_with_default(
+      data.sort,
+      local_user,
+      &local_site,
+    ))
+  };
   let time_range_seconds =
     time_range_seconds_with_default(data.time_range_seconds, local_user, &local_site);
   let limit = Some(fetch_limit_with_default(

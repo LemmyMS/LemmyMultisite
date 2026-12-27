@@ -17,7 +17,7 @@ use lemmy_api_utils::{
   },
 };
 use lemmy_db_schema::source::{keyword_block::LocalUserKeywordBlock, post::PostActions};
-use lemmy_db_schema_file::newtypes::PostId;
+use lemmy_db_schema_file::{enums::PostSortType, newtypes::PostId};
 use lemmy_db_views_local_user::LocalUserView;
 use lemmy_db_views_post::{PostView, api::GetPosts, impls::PostQuery};
 use lemmy_db_views_site::SiteView;
@@ -84,9 +84,13 @@ pub async fn list_posts(
     community_id,
   ));
 
-  let sort = Some(post_sort_type_with_default(
-    data.sort, local_user, local_site,
-  ));
+  let sort = if data.sort.is_none() && search_term.is_some() {
+    Some(PostSortType::Relevance)
+  } else {
+    Some(post_sort_type_with_default(
+      data.sort, local_user, local_site,
+    ))
+  };
   let time_range_seconds =
     time_range_seconds_with_default(data.time_range_seconds, local_user, local_site);
   let limit = Some(fetch_limit_with_default(data.limit, local_user, local_site));

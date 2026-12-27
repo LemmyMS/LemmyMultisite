@@ -9,6 +9,7 @@ use crate::{
       MultiCommunityFollowForm, MultiCommunityInsertForm, MultiCommunityUpdateForm,
       MultiCommunityUpsertForm,
     },
+    search::SearchDocument,
   },
   traits::ApubActor,
   utils::format_actor_url,
@@ -21,6 +22,7 @@ use diesel::{
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use lemmy_db_schema_file::{
   PersonId,
+  enums::SearchObjectType,
   newtypes::{CommunityId, LocalSiteId, MultiCommunityId},
   schema::{
     community, instance, multi_community, multi_community_entry, multi_community_follow, person,
@@ -63,6 +65,7 @@ impl Crud for MultiCommunity {
             ensure_multi_community_site(&mut conn.into(), local_site_id, multi.id).await?;
           }
         }
+        SearchDocument::sync_multi_community(&mut conn.into(), &multi).await?;
         Ok(multi)
       })
       .await
@@ -83,7 +86,29 @@ impl Crud for MultiCommunity {
           .await
           .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         MediaReference::sync_multi_community_all_sites(&mut conn.into(), id).await?;
+        SearchDocument::sync_multi_community(&mut conn.into(), &updated).await?;
         Ok(updated)
+      })
+      .await
+  }
+
+  async fn delete(pool: &mut DbPool<'_>, id: MultiCommunityId) -> LemmyResult<usize> {
+    let conn = &mut get_conn(pool).await?;
+    conn
+      .transaction::<usize, LemmyError, _>(async |conn| {
+        let deleted = diesel::delete(multi_community::table.find(id))
+          .execute(conn)
+          .await
+          .with_lemmy_type(LemmyErrorType::Deleted)?;
+        if deleted > 0 {
+          SearchDocument::delete_for_object(
+            &mut conn.into(),
+            SearchObjectType::MultiCommunity,
+            id.0,
+          )
+          .await?;
+        }
+        Ok(deleted)
       })
       .await
   }
@@ -104,6 +129,7 @@ impl MultiCommunity {
           .await
           .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         MediaReference::sync_multi_community_all_sites(&mut conn.into(), updated.id).await?;
+        SearchDocument::sync_multi_community(&mut conn.into(), &updated).await?;
         Ok(updated)
       })
       .await

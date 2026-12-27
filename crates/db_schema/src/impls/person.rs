@@ -8,6 +8,7 @@ use crate::{
       Person, PersonActions, PersonBlockForm, PersonFollowerForm, PersonInsertForm, PersonNoteForm,
       PersonUpdateForm,
     },
+    search::SearchDocument,
   },
   traits::{ApubActor, Blockable, Followable},
   utils::format_actor_url,
@@ -22,6 +23,7 @@ use diesel_async::{AsyncConnection, RunQueryDsl};
 use diesel_uplete::{UpleteCount, uplete};
 use lemmy_db_schema_file::{
   InstanceId, PersonId,
+  enums::SearchObjectType,
   newtypes::{CommunityId, LocalSiteId, LocalUserId},
   schema::{instance, instance_actions, local_site, local_user, person, person_actions},
 };
@@ -85,6 +87,7 @@ impl Crud for Person {
             ensure_person_site(&mut conn.into(), local_site_id, person.id).await?;
           }
         }
+        SearchDocument::sync_person(&mut conn.into(), &person).await?;
         Ok(person)
       })
       .await
@@ -119,7 +122,24 @@ impl Crud for Person {
           .await
           .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         MediaReference::sync_person_all_sites(&mut conn.into(), person_id).await?;
+        SearchDocument::sync_person(&mut conn.into(), &updated).await?;
         Ok(updated)
+      })
+      .await
+  }
+
+  async fn delete(pool: &mut DbPool<'_>, id: PersonId) -> LemmyResult<usize> {
+    let conn = &mut get_conn(pool).await?;
+    conn
+      .transaction::<usize, LemmyError, _>(async |conn| {
+        let deleted = diesel::delete(person::table.find(id))
+          .execute(conn)
+          .await
+          .with_lemmy_type(LemmyErrorType::Deleted)?;
+        if deleted > 0 {
+          SearchDocument::delete_for_object(&mut conn.into(), SearchObjectType::Person, id.0).await?;
+        }
+        Ok(deleted)
       })
       .await
   }
@@ -173,6 +193,7 @@ impl Person {
           .await
           .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         MediaReference::sync_person_all_sites(&mut conn.into(), updated.id).await?;
+        SearchDocument::sync_person(&mut conn.into(), &updated).await?;
         Ok(updated)
       })
       .await
@@ -225,6 +246,7 @@ impl Person {
           .await
           .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         MediaReference::sync_person_all_sites(&mut conn.into(), person_id).await?;
+        SearchDocument::sync_person(&mut conn.into(), &updated).await?;
         Ok(updated)
       })
       .await

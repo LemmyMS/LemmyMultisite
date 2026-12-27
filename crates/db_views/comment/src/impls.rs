@@ -30,7 +30,7 @@ use lemmy_db_schema_file::{
   InstanceId, PersonId,
   enums::{
     CommentSortType::{self, *},
-    ListingType,
+    ListingType, SearchObjectType,
   },
   joins::{
     creator_community_actions_join, creator_community_instance_actions_join,
@@ -46,7 +46,9 @@ use lemmy_diesel_utils::{
   connection::{DbPool, get_conn},
   pagination::{
     CursorData, PagedResponse, PaginationCursor, PaginationCursorConversion, paginate_response,
+    paginate_response_with,
   },
+  search::{fulltext_query, load_search_ranks},
   traits::Crud,
   utils::{Subpath, fuzzy_search, now, seconds_to_pg_interval},
 };
@@ -198,6 +200,7 @@ impl CommentQuery<'_> {
 
     // The left join below will return None in this case
     let my_person_id = self.local_user.person_id();
+    let fulltext_query = self.search_term.as_deref().and_then(fulltext_query);
 
     let mut query = CommentView::joins(my_person_id, site.instance_id)
       .filter(exists(
@@ -312,9 +315,18 @@ impl CommentQuery<'_> {
     }
 
     // The search term
-    if let Some(search_term) = self.search_term {
-      let searcher = fuzzy_search(&search_term);
-      query = query.filter(comment::content.ilike(searcher));
+    if let Some(search_term) = self.search_term.as_deref() {
+      if let Some(tsquery) = &fulltext_query {
+        query = query.filter(lemmy_diesel_utils::search_match_filter!(
+          "Comment",
+          "comment.id",
+          tsquery.clone(),
+          false
+        ));
+      } else {
+        let searcher = fuzzy_search(search_term);
+        query = query.filter(comment::content.ilike(searcher));
+      }
     }
 
     if !self.local_user.show_nsfw(site) {
@@ -363,38 +375,82 @@ impl CommentQuery<'_> {
     };
     query = query.limit(limit);
 
-    // Only sort by ascending for Old
-    let sort = self.sort.unwrap_or(Hot);
-    let sort_direction = asc_if(sort == Old);
+    let default_sort = {
+      let sort = self
+        .local_user
+        .map(|u| u.default_comment_sort_type)
+        .unwrap_or(local_site.default_comment_sort_type);
+      if sort == Relevance {
+        Hot
+      } else {
+        sort
+      }
+    };
+    let sort = match self.sort.unwrap_or(Hot) {
+      Relevance if fulltext_query.is_none() => default_sort,
+      sort => sort,
+    };
+    let relevance_sort = fulltext_query.is_some()
+      && (self.sort == Some(Relevance)
+        || (self.sort.is_none() && self.search_term.is_some()));
 
-    let mut pq = CommentView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
-
-    // Order by a subpath for max depth queries
-    // Only order if filtering by a post id, or parent_path. DOS potential otherwise and max_depth
-    // + !post_id isn't used anyways (afaik)
-    if self.max_depth.is_some() && (self.post_id.is_some() || self.parent_path.is_some()) {
-      pq = pq
-        // Always order by the parent path first
-        .then_order_by(Subpath(key::path))
-    }
-
-    // Distinguished comments should go first when viewing post
-    // Don't do for new / old sorts
-    if sort != New && sort != Old && (self.post_id.is_some() || self.parent_path.is_some()) {
-      pq = pq.then_order_by(key::distinguished);
-    }
-
-    pq = match sort {
-      Hot => pq.then_order_by(key::hot_rank).then_order_by(key::score),
-      Controversial => pq.then_order_by(key::controversy_rank),
-      Old | New => pq.then_order_by(key::published_at),
-      Top => pq.then_order_by(key::score),
-    }
-    // Tie breaker
-    .then_order_by(key::id);
-
+    let mut res = if relevance_sort {
+      let tsquery = fulltext_query.clone().unwrap_or_default();
+      let mut back = false;
+      if let Some(cursor) = &self.page_cursor {
+        let (rank, id, cursor_back) = cursor.decode_search_cursor()?;
+        back = cursor_back;
+        let op = if back { ">" } else { "<" };
+        query = query.filter(lemmy_diesel_utils::search_cursor_filter!(
+          "Comment",
+          "comment.id",
+          tsquery.clone(),
+          op,
+          rank,
+          id
+        ));
+      }
+      query = if back {
+        query
+          .order_by(lemmy_diesel_utils::search_rank_expr!(
+            "Comment",
+            "comment.id",
+            tsquery.clone()
+          ))
+          .then_order_by(comment::id)
+      } else {
+        query
+          .order_by(diesel::ExpressionMethods::desc(
+            lemmy_diesel_utils::search_rank_expr!("Comment", "comment.id", tsquery.clone()),
+          ))
+          .then_order_by(comment::id.desc())
+      };
+      let conn = &mut get_conn(pool).await?;
+      let mut loaded = query.load::<CommentView>(conn).await?;
+      if back {
+        loaded.reverse();
+      }
+      loaded
+    } else {
+      let sort_direction = asc_if(sort == Old);
+      let mut pq = CommentView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
+      if self.max_depth.is_some() && (self.post_id.is_some() || self.parent_path.is_some()) {
+        pq = pq.then_order_by(Subpath(key::path))
+      }
+      if sort != New && sort != Old && (self.post_id.is_some() || self.parent_path.is_some()) {
+        pq = pq.then_order_by(key::distinguished);
+      }
+      pq = match sort {
+        Hot | Relevance => pq.then_order_by(key::hot_rank).then_order_by(key::score),
+        Controversial => pq.then_order_by(key::controversy_rank),
+        Old | New => pq.then_order_by(key::published_at),
+        Top => pq.then_order_by(key::score),
+      }
+      .then_order_by(key::id);
+      let conn = &mut get_conn(pool).await?;
+      pq.load::<CommentView>(conn).await?
+    };
     let conn = &mut get_conn(pool).await?;
-    let mut res = pq.load::<CommentView>(conn).await?;
     let locally_removed: Vec<CommentId> = comment_site::table
       .filter(comment_site::local_site_id.eq(local_site.id))
       .filter(comment_site::removed.or(comment_site::ban_removed))
@@ -407,7 +463,24 @@ impl CommentQuery<'_> {
       }
     }
 
-    paginate_response(res, limit, self.page_cursor)
+    if relevance_sort {
+      let tsquery = fulltext_query.as_deref().unwrap_or_default();
+      let mut ids = Vec::new();
+      if let Some((first, _)) = res.split_first() {
+        ids.push(first.comment.id.0);
+      }
+      if let Some((last, _)) = res.split_last() {
+        ids.push(last.comment.id.0);
+      }
+      let ranks = load_search_ranks(conn, SearchObjectType::Comment, &ids, tsquery).await?;
+      paginate_response_with(res, limit, self.page_cursor, |view| {
+        let id = view.comment.id.0;
+        let rank = ranks.get(&id).copied().unwrap_or_default();
+        CursorData::new_plain(format!("{rank},{id}"))
+      })
+    } else {
+      paginate_response(res, limit, self.page_cursor)
+    }
   }
 }
 
@@ -1420,6 +1493,75 @@ mod tests {
     assert_length!(1, comment_search_by_name);
     assert_eq!(data.comment_2.id, comment_search_by_name[0].comment.id);
 
+    cleanup(data, pool).await
+  }
+
+  #[tokio::test]
+  #[serial]
+  async fn chinese_search_and_pagination() -> LemmyResult<()> {
+    let pool = &build_db_pool_for_tests();
+    let pool = &mut pool.into();
+    let data = init_data(pool).await?;
+    let make_comment = |content: &str| CommentInsertForm {
+      origin_local_site_id: Some(data.local_site.id),
+      ..CommentInsertForm::new(
+        data.timmy.person.id,
+        data.post.id,
+        data.community.id,
+        content.to_string(),
+      )
+    };
+    let c1 = Comment::create(pool, &make_comment("支持中文全文搜索"), None).await?;
+    let c2 = Comment::create(pool, &make_comment("中文搜索 分页词"), None).await?;
+    let c3 = Comment::create(pool, &make_comment("分页词 second"), None).await?;
+
+    let chinese = CommentQuery {
+      community_id: Some(data.community.id),
+      post_id: Some(data.post.id),
+      search_term: Some("搜索 中文".into()),
+      ..Default::default()
+    }
+    .list(pool, &data.site, &data.local_site)
+    .await?;
+    assert!(chinese.iter().any(|v| v.comment.id == c1.id));
+    assert!(chinese.iter().any(|v| v.comment.id == c2.id));
+    assert!(!chinese.iter().any(|v| v.comment.id == c3.id));
+
+    let page1 = CommentQuery {
+      community_id: Some(data.community.id),
+      post_id: Some(data.post.id),
+      search_term: Some("分页词".into()),
+      limit: Some(1),
+      ..Default::default()
+    }
+    .list(pool, &data.site, &data.local_site)
+    .await?;
+    assert_eq!(page1.items.len(), 1);
+    assert!(page1.next_page.is_some());
+    let page2 = CommentQuery {
+      community_id: Some(data.community.id),
+      post_id: Some(data.post.id),
+      search_term: Some("分页词".into()),
+      limit: Some(1),
+      page_cursor: page1.next_page.clone(),
+      ..Default::default()
+    }
+    .list(pool, &data.site, &data.local_site)
+    .await?;
+    assert_eq!(page2.items.len(), 1);
+    assert_ne!(page1.items[0].comment.id, page2.items[0].comment.id);
+    let back = CommentQuery {
+      community_id: Some(data.community.id),
+      post_id: Some(data.post.id),
+      search_term: Some("分页词".into()),
+      limit: Some(1),
+      page_cursor: page2.prev_page.clone(),
+      ..Default::default()
+    }
+    .list(pool, &data.site, &data.local_site)
+    .await?;
+    assert_eq!(back.items.len(), 1);
+    assert_eq!(page1.items[0].comment.id, back.items[0].comment.id);
     cleanup(data, pool).await
   }
 

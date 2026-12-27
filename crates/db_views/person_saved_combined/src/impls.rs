@@ -169,12 +169,29 @@ impl PersonSavedCombinedQuery {
     }
 
     // The search term
-    if let Some(search_term) = self.search_term {
-      let searcher = fuzzy_search(&search_term);
+    if let Some(search_term) = self.search_term.as_deref() {
+      if let Some(tsquery) = lemmy_diesel_utils::search::fulltext_query(search_term) {
+        query = query.filter(
+          lemmy_diesel_utils::search_match_filter!(
+            "Post",
+            "post.id",
+            tsquery.clone(),
+            false
+          )
+          .or(lemmy_diesel_utils::search_match_filter!(
+            "Comment",
+            "comment.id",
+            tsquery,
+            false
+          )),
+        );
+      } else {
+        let searcher = fuzzy_search(search_term);
 
-      let post_name_filter = post::name.ilike(searcher.clone());
-      let comment_content_filter = comment::content.ilike(searcher.clone());
-      query = query.filter(post_name_filter.or(comment_content_filter));
+        let post_name_filter = post::name.ilike(searcher.clone());
+        let comment_content_filter = comment::content.ilike(searcher.clone());
+        query = query.filter(post_name_filter.or(comment_content_filter));
+      }
     }
 
     // Sorting by saved desc

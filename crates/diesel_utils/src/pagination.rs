@@ -153,6 +153,32 @@ impl PaginationCursor {
   pub fn is_back(self) -> LemmyResult<bool> {
     Ok(self.into_internal()?.back)
   }
+
+  /// Decode a cursor created for relevance-ordered search results.
+  pub fn decode_search_cursor(&self) -> LemmyResult<(i64, i32, bool)> {
+    let internal = self.clone().into_internal()?;
+    let data = internal.data.plain();
+    let (rank, id) = data
+      .split_once(',')
+      .ok_or(LemmyErrorType::CouldntParsePaginationToken)?;
+    let rank = rank
+      .parse::<i64>()
+      .map_err(|_err| LemmyErrorType::CouldntParsePaginationToken)?;
+    let id = id
+      .parse::<i32>()
+      .map_err(|_err| LemmyErrorType::CouldntParsePaginationToken)?;
+    Ok((rank, id, internal.back))
+  }
+}
+
+/// Create a pagination cursor for a relevance-ordered search result.
+#[cfg(feature = "full")]
+pub fn search_pagination_cursor(rank: i64, id: i32, back: bool) -> LemmyResult<PaginationCursor> {
+  PaginationCursor::from_internal(PaginationCursorInternal {
+    back,
+    data: CursorData::new_plain(format!("{rank},{id}")),
+    recovery: false,
+  })
 }
 
 impl From<String> for PaginationCursor {
@@ -242,9 +268,28 @@ pub fn paginate_response<#[cfg(feature = "ts-rs")] T: ts_rs::TS, #[cfg(not(featu
 where
   T: PaginationCursorConversion + Serialize + for<'a> Deserialize<'a>,
 {
+  paginate_response_with(
+    data,
+    limit,
+    request_cursor,
+    PaginationCursorConversion::to_cursor,
+  )
+}
+
+/// Add prev/next cursors to query results using a custom cursor builder.
+#[cfg(feature = "full")]
+pub fn paginate_response_with<T, F>(
+  data: Vec<T>,
+  limit: i64,
+  request_cursor: Option<PaginationCursor>,
+  to_cursor: F,
+) -> LemmyResult<PagedResponse<T>>
+where
+  F: Fn(&T) -> CursorData,
+{
   let make_cursor = |item: Option<&T>, back: bool| -> LemmyResult<Option<PaginationCursor>> {
     if let Some(item) = item {
-      let data = item.to_cursor();
+      let data = to_cursor(item);
       let cursor = PaginationCursorInternal {
         data,
         back,

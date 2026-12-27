@@ -22,7 +22,7 @@ use lemmy_db_schema::{
 };
 use lemmy_db_schema_file::{
   PersonId,
-  enums::{CommunityFollowerState, ListingType},
+  enums::{CommunityFollowerState, ListingType, SearchObjectType},
   joins::{
     my_community_actions_join, my_instance_communities_actions_join, my_local_user_admin_join,
     my_multi_community_follower_join,
@@ -37,7 +37,9 @@ use lemmy_diesel_utils::{
   connection::{DbPool, get_conn},
   pagination::{
     CursorData, PagedResponse, PaginationCursor, PaginationCursorConversion, paginate_response,
+    paginate_response_with,
   },
+  search::{fulltext_query, load_search_ranks},
   traits::Crud,
   utils::{LowerKey, fuzzy_search, now, seconds_to_pg_interval},
 };
@@ -144,6 +146,7 @@ impl CommunityQuery<'_> {
     use lemmy_db_schema::CommunitySortType::*;
 
     let limit = limit_fetch(self.limit, None)?;
+    let fulltext_query = self.search_term.as_deref().and_then(fulltext_query);
 
     let mut query = CommunityView::joins(self.local_user.person_id())
       .filter(exists(
@@ -216,22 +219,31 @@ impl CommunityQuery<'_> {
     }
 
     // The search term
-    if let Some(search_term) = self.search_term {
-      let searcher = fuzzy_search(&search_term);
-
-      let name_or_title_filter = community::name
-        .ilike(searcher.clone())
-        // Also include the ap_id to allow for instance searching
-        .or(community::ap_id.ilike(searcher.clone()))
-        .or(community::title.ilike(searcher.clone()));
-
-      query = if self.search_title_only.unwrap_or_default() {
-        query.filter(name_or_title_filter)
+    if let Some(search_term) = self.search_term.as_deref() {
+      if let Some(tsquery) = &fulltext_query {
+        query = query.filter(lemmy_diesel_utils::search_match_filter!(
+          "Community",
+          "community.id",
+          tsquery.clone(),
+          self.search_title_only.unwrap_or_default()
+        ));
       } else {
-        let body_or_description_filter = community::summary
+        let searcher = fuzzy_search(search_term);
+
+        let name_or_title_filter = community::name
           .ilike(searcher.clone())
-          .or(community::sidebar.ilike(searcher.clone()));
-        query.filter(name_or_title_filter.or(body_or_description_filter))
+          // Also include the ap_id to allow for instance searching
+          .or(community::ap_id.ilike(searcher.clone()))
+          .or(community::title.ilike(searcher.clone()));
+
+        query = if self.search_title_only.unwrap_or_default() {
+          query.filter(name_or_title_filter)
+        } else {
+          let body_or_description_filter = community::summary
+            .ilike(searcher.clone())
+            .or(community::sidebar.ilike(searcher.clone()));
+          query.filter(name_or_title_filter.or(body_or_description_filter))
+        }
       }
     }
 
@@ -241,36 +253,79 @@ impl CommunityQuery<'_> {
         .filter(community::published_at.gt(now() - seconds_to_pg_interval(time_range_seconds)));
     }
 
-    // Only sort by ascending for Old or NameAsc sorts.
-    let sort = self.sort.unwrap_or_default();
-    let sort_direction = asc_if(sort == Old || sort == NameAsc);
-
-    let mut pq = CommunityView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
-
-    pq = match sort {
-      Hot => pq.then_order_by(key::hot_rank),
-      Comments => pq.then_order_by(key::comments),
-      Posts => pq.then_order_by(key::posts),
-      New => pq.then_order_by(key::published_at),
-      Old => pq.then_order_by(key::published_at),
-      Subscribers => pq.then_order_by(key::subscribers),
-      SubscribersLocal => pq.then_order_by(key::subscribers_local),
-      ActiveSixMonths => pq.then_order_by(key::users_active_half_year),
-      ActiveMonthly => pq.then_order_by(key::users_active_month),
-      ActiveWeekly => pq.then_order_by(key::users_active_week),
-      ActiveDaily => pq.then_order_by(key::users_active_day),
-      NameAsc => pq.then_order_by(LowerKey(key::name)),
-      NameDesc => pq.then_order_by(LowerKey(key::name)),
+    let sort = match self.sort.unwrap_or_default() {
+      Relevance if fulltext_query.is_none() => CommunitySortType::default(),
+      sort => sort,
     };
-
-    // finally use unique id as tie breaker
-    pq = pq.then_order_by(key::id);
-
+    let relevance_sort = fulltext_query.is_some()
+      && (self.sort == Some(Relevance)
+        || (self.sort.is_none() && self.search_term.is_some()));
+    let mut res = if relevance_sort {
+      let tsquery = fulltext_query.clone().unwrap_or_default();
+      let mut back = false;
+      if let Some(cursor) = &self.page_cursor {
+        let (rank, id, cursor_back) = cursor.decode_search_cursor()?;
+        back = cursor_back;
+        let op = if back { ">" } else { "<" };
+        query = query.filter(lemmy_diesel_utils::search_cursor_filter!(
+          "Community",
+          "community.id",
+          tsquery.clone(),
+          op,
+          rank,
+          id
+        ));
+      }
+      query = if back {
+        query
+          .order_by(lemmy_diesel_utils::search_rank_expr!(
+            "Community",
+            "community.id",
+            tsquery.clone()
+          ))
+          .then_order_by(community::id)
+      } else {
+        query
+          .order_by(diesel::ExpressionMethods::desc(
+            lemmy_diesel_utils::search_rank_expr!("Community", "community.id", tsquery.clone()),
+          ))
+          .then_order_by(community::id.desc())
+      };
+      let conn = &mut get_conn(pool).await?;
+      let mut loaded = query
+        .load::<CommunityView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?;
+      if back {
+        loaded.reverse();
+      }
+      loaded
+    } else {
+      let sort_direction = asc_if(sort == Old || sort == NameAsc);
+      let mut pq = CommunityView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
+      pq = match sort {
+        Hot | Relevance => pq.then_order_by(key::hot_rank),
+        Comments => pq.then_order_by(key::comments),
+        Posts => pq.then_order_by(key::posts),
+        New => pq.then_order_by(key::published_at),
+        Old => pq.then_order_by(key::published_at),
+        Subscribers => pq.then_order_by(key::subscribers),
+        SubscribersLocal => pq.then_order_by(key::subscribers_local),
+        ActiveSixMonths => pq.then_order_by(key::users_active_half_year),
+        ActiveMonthly => pq.then_order_by(key::users_active_month),
+        ActiveWeekly => pq.then_order_by(key::users_active_week),
+        ActiveDaily => pq.then_order_by(key::users_active_day),
+        NameAsc => pq.then_order_by(LowerKey(key::name)),
+        NameDesc => pq.then_order_by(LowerKey(key::name)),
+      };
+      pq = pq.then_order_by(key::id);
+      let conn = &mut get_conn(pool).await?;
+      pq
+        .load::<CommunityView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?
+    };
     let conn = &mut get_conn(pool).await?;
-    let mut res = pq
-      .load::<CommunityView>(conn)
-      .await
-      .with_lemmy_type(LemmyErrorType::NotFound)?;
     let locally_removed: Vec<CommunityId> = community_site::table
       .filter(community_site::local_site_id.eq(local_site.id))
       .filter(community_site::removed.eq(true))
@@ -282,7 +337,24 @@ impl CommunityQuery<'_> {
         community_view.community.removed = true;
       }
     }
-    paginate_response(res, limit, self.page_cursor)
+    if relevance_sort {
+      let tsquery = fulltext_query.as_deref().unwrap_or_default();
+      let mut ids = Vec::new();
+      if let Some((first, _)) = res.split_first() {
+        ids.push(first.community.id.0);
+      }
+      if let Some((last, _)) = res.split_last() {
+        ids.push(last.community.id.0);
+      }
+      let ranks = load_search_ranks(conn, SearchObjectType::Community, &ids, tsquery).await?;
+      paginate_response_with(res, limit, self.page_cursor, |view| {
+        let id = view.community.id.0;
+        let rank = ranks.get(&id).copied().unwrap_or_default();
+        CursorData::new_plain(format!("{rank},{id}"))
+      })
+    } else {
+      paginate_response(res, limit, self.page_cursor)
+    }
   }
 }
 
@@ -429,6 +501,7 @@ impl MultiCommunityQuery<'_> {
     let my_person_id = self.local_user.person_id().unwrap_or(PersonId(-1));
 
     let limit = limit_fetch(self.limit, self.no_limit)?;
+    let fulltext_query = self.search_term.as_deref().and_then(fulltext_query);
     let mut query = MultiCommunityView::joins(self.local_user.person_id())
       .filter(exists(
         multi_community_site::table
@@ -459,50 +532,125 @@ impl MultiCommunityQuery<'_> {
     }
 
     // The search term
-    if let Some(search_term) = self.search_term {
-      let searcher = fuzzy_search(&search_term);
-
-      let name_or_title_filter = multi_community::name
-        .ilike(searcher.clone())
-        .or(multi_community::title.ilike(searcher.clone()));
-
-      query = if self.search_title_only.unwrap_or_default() {
-        query.filter(name_or_title_filter)
+    if let Some(search_term) = self.search_term.as_deref() {
+      if let Some(tsquery) = &fulltext_query {
+        query = query.filter(lemmy_diesel_utils::search_match_filter!(
+          "MultiCommunity",
+          "multi_community.id",
+          tsquery.clone(),
+          self.search_title_only.unwrap_or_default()
+        ));
       } else {
-        let body_or_description_filter = multi_community::summary
+        let searcher = fuzzy_search(search_term);
+
+        let name_or_title_filter = multi_community::name
           .ilike(searcher.clone())
-          .or(multi_community::sidebar.ilike(searcher.clone()));
-        query.filter(name_or_title_filter.or(body_or_description_filter))
+          .or(multi_community::title.ilike(searcher.clone()));
+
+        query = if self.search_title_only.unwrap_or_default() {
+          query.filter(name_or_title_filter)
+        } else {
+          let body_or_description_filter = multi_community::summary
+            .ilike(searcher.clone())
+            .or(multi_community::sidebar.ilike(searcher.clone()));
+          query.filter(name_or_title_filter.or(body_or_description_filter))
+        }
       }
     }
 
-    // Only sort by ascending for Old or NameAsc sorts.
-    let sort = self.sort.unwrap_or_default();
-    let sort_direction = asc_if(sort == Old || sort == NameAsc);
-
-    let mut pq =
-      MultiCommunityView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
-
-    pq = match sort {
-      New => pq.then_order_by(mkey::published_at),
-      Old => pq.then_order_by(mkey::published_at),
-      Communities => pq.then_order_by(mkey::communities),
-      Subscribers => pq.then_order_by(mkey::subscribers),
-      SubscribersLocal => pq.then_order_by(mkey::subscribers_local),
-      NameAsc => pq.then_order_by(LowerKey(mkey::name)),
-      NameDesc => pq.then_order_by(LowerKey(mkey::name)),
+    let sort = match self.sort.unwrap_or_default() {
+      Relevance if fulltext_query.is_none() => MultiCommunitySortType::default(),
+      sort => sort,
     };
-
-    // finally use unique id as tie breaker
-    pq = pq.then_order_by(mkey::id);
-
+    let relevance_sort = fulltext_query.is_some()
+      && (self.sort == Some(Relevance)
+        || (self.sort.is_none() && self.search_term.is_some()));
+    let res = if relevance_sort {
+      let tsquery = fulltext_query.clone().unwrap_or_default();
+      let mut back = false;
+      if let Some(cursor) = &self.page_cursor {
+        let (rank, id, cursor_back) = cursor.decode_search_cursor()?;
+        back = cursor_back;
+        let op = if back { ">" } else { "<" };
+        query = query.filter(lemmy_diesel_utils::search_cursor_filter!(
+          "MultiCommunity",
+          "multi_community.id",
+          tsquery.clone(),
+          op,
+          rank,
+          id
+        ));
+      }
+      query = if back {
+        query
+          .order_by(lemmy_diesel_utils::search_rank_expr!(
+            "MultiCommunity",
+            "multi_community.id",
+            tsquery.clone()
+          ))
+          .then_order_by(multi_community::id)
+      } else {
+        query
+          .order_by(diesel::ExpressionMethods::desc(
+            lemmy_diesel_utils::search_rank_expr!(
+              "MultiCommunity",
+              "multi_community.id",
+              tsquery.clone()
+            ),
+          ))
+          .then_order_by(multi_community::id.desc())
+      };
+      let conn = &mut get_conn(pool).await?;
+      let mut loaded = query
+        .load::<MultiCommunityView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?;
+      if back {
+        loaded.reverse();
+      }
+      loaded
+    } else {
+      let sort_direction = asc_if(sort == Old || sort == NameAsc);
+      let mut pq =
+        MultiCommunityView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
+      pq = match sort {
+        New => pq.then_order_by(mkey::published_at),
+        Old => pq.then_order_by(mkey::published_at),
+        Communities => pq.then_order_by(mkey::communities),
+        Subscribers => pq.then_order_by(mkey::subscribers),
+        SubscribersLocal => pq.then_order_by(mkey::subscribers_local),
+        NameAsc => pq.then_order_by(LowerKey(mkey::name)),
+        NameDesc => pq.then_order_by(LowerKey(mkey::name)),
+        Relevance => pq.then_order_by(mkey::subscribers),
+      };
+      pq = pq.then_order_by(mkey::id);
+      let conn = &mut get_conn(pool).await?;
+      pq
+        .load::<MultiCommunityView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?
+    };
     let conn = &mut get_conn(pool).await?;
-    let res = pq
-      .load::<MultiCommunityView>(conn)
-      .await
-      .with_lemmy_type(LemmyErrorType::NotFound)?;
 
-    paginate_response(res, limit, self.page_cursor)
+    if relevance_sort {
+      let tsquery = fulltext_query.as_deref().unwrap_or_default();
+      let mut ids = Vec::new();
+      if let Some((first, _)) = res.split_first() {
+        ids.push(first.multi.id.0);
+      }
+      if let Some((last, _)) = res.split_last() {
+        ids.push(last.multi.id.0);
+      }
+      let ranks =
+        load_search_ranks(conn, SearchObjectType::MultiCommunity, &ids, tsquery).await?;
+      paginate_response_with(res, limit, self.page_cursor, |view| {
+        let id = view.multi.id.0;
+        let rank = ranks.get(&id).copied().unwrap_or_default();
+        CursorData::new_plain(format!("{rank},{id}"))
+      })
+    } else {
+      paginate_response(res, limit, self.page_cursor)
+    }
   }
 }
 

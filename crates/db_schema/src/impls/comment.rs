@@ -7,6 +7,7 @@ use crate::{
       CommentUpdateForm,
     },
     media::MediaReference,
+    search::SearchDocument,
   },
   traits::{Likeable, Saveable},
   utils::DELETED_REPLACEMENT_TEXT,
@@ -23,6 +24,7 @@ use diesel_ltree::{Ltree, dsl::LtreeExtensions};
 use diesel_uplete::{UpleteCount, uplete};
 use lemmy_db_schema_file::{
   InstanceId, PersonId,
+  enums::SearchObjectType,
   newtypes::{CommentId, CommunityId, LocalSiteId, PostId},
   schema::{comment, comment_actions, community, post},
 };
@@ -62,6 +64,7 @@ impl Comment {
         .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         for comment in &changed {
           MediaReference::sync_comment_all_sites(&mut conn.into(), comment.id).await?;
+          SearchDocument::sync_comment(&mut conn.into(), comment).await?;
         }
         Ok(changed)
       })
@@ -238,6 +241,7 @@ impl Comment {
         }
         .with_lemmy_type(LemmyErrorType::CouldntCreate)?;
         MediaReference::sync_comment_all_sites(&mut conn.into(), updated.id).await?;
+        SearchDocument::sync_comment(&mut conn.into(), &updated).await?;
         Ok(updated)
       })
       .await
@@ -460,7 +464,25 @@ impl Crud for Comment {
           .await
           .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         MediaReference::sync_comment_all_sites(&mut conn.into(), comment_id).await?;
+        SearchDocument::sync_comment(&mut conn.into(), &updated).await?;
         Ok(updated)
+      })
+      .await
+  }
+
+  async fn delete(pool: &mut DbPool<'_>, id: CommentId) -> LemmyResult<usize> {
+    let conn = &mut get_conn(pool).await?;
+    conn
+      .transaction::<usize, LemmyError, _>(async |conn| {
+        let deleted = diesel::delete(comment::table.find(id))
+          .execute(conn)
+          .await
+          .with_lemmy_type(LemmyErrorType::Deleted)?;
+        if deleted > 0 {
+          SearchDocument::delete_for_object(&mut conn.into(), SearchObjectType::Comment, id.0)
+            .await?;
+        }
+        Ok(deleted)
       })
       .await
   }

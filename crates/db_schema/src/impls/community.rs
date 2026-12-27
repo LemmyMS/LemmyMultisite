@@ -10,6 +10,7 @@ use crate::{
     local_site::LocalSite,
     media::MediaReference,
     post::Post,
+    search::SearchDocument,
   },
   traits::{ApubActor, Bannable, Blockable, Followable},
   utils::{
@@ -30,7 +31,7 @@ use diesel_uplete::{UpleteCount, uplete};
 use lemmy_db_schema_file::enums::CommunityVisibility;
 use lemmy_db_schema_file::{
   PersonId,
-  enums::{CommunityFollowerState, CommunityNotificationsMode, ListingType},
+  enums::{CommunityFollowerState, CommunityNotificationsMode, ListingType, SearchObjectType},
   newtypes::{CommunityId, LocalSiteId},
   schema::{comment, community, community_actions, instance, local_site, local_user, person, post},
 };
@@ -88,6 +89,7 @@ impl Crud for Community {
           }
         }
 
+        SearchDocument::sync_community(&mut conn.into(), &community_).await?;
         Ok(community_)
       })
       .await
@@ -123,7 +125,29 @@ impl Crud for Community {
           .await
           .with_lemmy_type(LemmyErrorType::CouldntUpdate)?;
         MediaReference::sync_community_all_sites(&mut conn.into(), community_id).await?;
+        SearchDocument::sync_community(&mut conn.into(), &updated).await?;
         Ok(updated)
+      })
+      .await
+  }
+
+  async fn delete(pool: &mut DbPool<'_>, id: CommunityId) -> LemmyResult<usize> {
+    let conn = &mut get_conn(pool).await?;
+    conn
+      .transaction::<usize, LemmyError, _>(async |conn| {
+        let deleted = diesel::delete(community::table.find(id))
+          .execute(conn)
+          .await
+          .with_lemmy_type(LemmyErrorType::Deleted)?;
+        if deleted > 0 {
+          SearchDocument::delete_for_object(
+            &mut conn.into(),
+            SearchObjectType::Community,
+            id.0,
+          )
+          .await?;
+        }
+        Ok(deleted)
       })
       .await
   }
@@ -298,6 +322,7 @@ impl Community {
         }
 
         MediaReference::sync_community_all_sites(&mut conn.into(), community_.id).await?;
+        SearchDocument::sync_community(&mut conn.into(), &community_).await?;
         Ok(community_)
       })
       .await

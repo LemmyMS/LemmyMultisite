@@ -44,6 +44,7 @@ pub enum CommunitySortType {
   Posts,
   Subscribers,
   SubscribersLocal,
+  Relevance,
 }
 
 /// The local user sort type.
@@ -82,6 +83,7 @@ pub enum PersonSortType {
   Old,
   PostScore,
   CommentScore,
+  Relevance,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -97,6 +99,7 @@ pub enum MultiCommunitySortType {
   #[default]
   Subscribers,
   SubscribersLocal,
+  Relevance,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -129,6 +132,21 @@ pub enum SearchType {
   Communities,
   Users,
   MultiCommunities,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-rs", ts(export))]
+/// Sort order for full-text search results.
+pub enum SearchSortType {
+  #[default]
+  Relevance,
+  New,
+  Old,
+  Top,
+  Hot,
+  Active,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Hash)]

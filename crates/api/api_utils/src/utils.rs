@@ -1442,6 +1442,17 @@ mod tests {
 
   #[tokio::test]
   #[serial]
+  async fn private_instance_blocks_anonymous_search() -> LemmyResult<()> {
+    let context = LemmyContext::init_test_context().await;
+    let pool = &mut context.pool();
+    let mut data = TestData::create(pool).await?;
+    data.local_site.private_instance = true;
+    assert!(check_private_instance(&None, &data.local_site).is_err());
+    Ok(())
+  }
+
+  #[tokio::test]
+  #[serial]
   async fn global_community_actions_require_site_ownership_or_mod_role() -> LemmyResult<()> {
     use lemmy_db_schema::source::{
       community::{CommunityInsertForm, CommunityModeratorForm},

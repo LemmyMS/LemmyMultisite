@@ -29,6 +29,7 @@ opt-level = 1
 [workspace]
 members = [
   "crates/utils",
+  "crates/search",
   "crates/db_schema",
   "crates/db_schema_file",
   "crates/diesel_utils",
@@ -131,6 +132,7 @@ lemmy_apub = { version = "=1.0.0-beta.3", path = "./crates/apub/apub" }
 lemmy_apub_activities = { version = "=1.0.0-beta.3", path = "./crates/apub/activities" }
 lemmy_apub_objects = { version = "=1.0.0-beta.3", path = "./crates/apub/objects" }
 lemmy_utils = { version = "=1.0.0-beta.3", path = "./crates/utils", default-features = false }
+lemmy_search = { version = "=1.0.0-beta.3", path = "./crates/search" }
 lemmy_db_schema = { version = "=1.0.0-beta.3", path = "./crates/db_schema" }
 lemmy_db_schema_file = { version = "=1.0.0-beta.3", path = "./crates/db_schema_file" }
 lemmy_diesel_utils = { version = "=1.0.0-beta.3", path = "./crates/diesel_utils" }
@@ -245,6 +247,9 @@ urlencoding = "2.1.3"
 
 moka = { version = "0.12.16", features = ["future"] }
 i-love-jesus = { version = "0.3.0" }
+charabia = { version = "0.10.0", default-features = false }
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14.0"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 pretty_assertions = "1.4.1"
 derive-new = "0.7.0"

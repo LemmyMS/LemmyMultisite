@@ -21,6 +21,7 @@ use lemmy_db_schema::{
       CommunityModeratorForm, CommunityPersonBanForm, CommunityUpdateForm,
     },
     community_tag::{CommunityTag, CommunityTagInsertForm, PostCommunityTag},
+    community_ban::{CommunityBan, CommunityBanForm},
     images::{ImageDetails, ImageDetailsInsertForm},
     instance::{
       Instance, InstanceActions, InstanceBanForm, InstanceCommunitiesBlockForm,
@@ -1805,7 +1806,10 @@ async fn pagination_includes_each_post_once(data: &mut Data) -> LemmyResult<()> 
   // unsorted comparison with hashset
   assert_eq!(
     inserted_post_ids,
-    listed_post_ids_forward.iter().cloned().collect()
+    listed_post_ids_forward
+      .iter()
+      .cloned()
+      .collect::<HashSet<PostId>>()
   );
 
   // By going backwards from the last page we dont see the last page again, so remove those items
@@ -1889,7 +1893,10 @@ async fn active_rank_cursor_pagination_keeps_equal_ranks(data: &mut Data) -> Lem
     }
   }
 
-  assert_eq!(expected_ids, actual_ids.iter().copied().collect());
+  assert_eq!(
+    expected_ids,
+    actual_ids.iter().copied().collect::<HashSet<PostId>>()
+  );
   assert_eq!(actual_ids.len(), expected_ids.len());
   Community::delete(pool, community.id).await?;
   Ok(())
@@ -3037,6 +3044,303 @@ async fn search(data: &mut Data) -> LemmyResult<()> {
   assert_length!(1, search_url_only);
   assert_eq!(POST_WITH_TAGS, search_url_only[0].post.name);
 
+  Ok(())
+}
+
+async fn list_pagetoken(
+  pool: &mut DbPool<'_>,
+  data: &Data,
+  community_id: lemmy_db_schema_file::newtypes::CommunityId,
+  cursor: Option<PaginationCursor>,
+) -> LemmyResult<lemmy_diesel_utils::pagination::PagedResponse<PostView>> {
+  PostQuery {
+    community_id: Some(community_id),
+    search_term: Some("pagetoken".into()),
+    sort: Some(PostSortType::Relevance),
+    limit: Some(1),
+    page_cursor: cursor,
+    ..Default::default()
+  }
+  .list(pool, &data.site, &data.local_site)
+  .await
+}
+
+#[test_context(Data)]
+#[tokio::test]
+#[serial]
+async fn search_relevance_pagination_and_chinese(data: &mut Data) -> LemmyResult<()> {
+  let pool = &data.pool();
+  let pool = &mut pool.into();
+  let community = Community::create(
+    pool,
+    &CommunityInsertForm {
+      origin_local_site_id: Some(data.local_site.id),
+      ..CommunityInsertForm::new(
+        data.instance.id,
+        "ft_community".into(),
+        "pubkey".into(),
+      )
+    },
+  )
+  .await?;
+  let make_post = |name: &str, body: &str| PostInsertForm {
+    body: Some(body.to_string()),
+    origin_local_site_id: Some(data.local_site.id),
+    ..PostInsertForm::new(name.to_string(), data.tegan.person.id, community.id)
+  };
+
+  let title_post =
+    Post::create(pool, &make_post("zebra title", "plain body")).await?;
+  let body_post =
+    Post::create(pool, &make_post("plain title", "zebra body")).await?;
+  let chinese_post = Post::create(
+    pool,
+    &make_post("普通标题", "支持中文全文搜索"),
+  )
+  .await?;
+
+  let ranked = PostQuery {
+    community_id: Some(community.id),
+    search_term: Some("zebra".into()),
+    sort: Some(PostSortType::Relevance),
+    ..Default::default()
+  }
+  .list(pool, &data.site, &data.local_site)
+  .await?;
+  assert_eq!(ranked.items.len(), 2);
+  assert_eq!(title_post.id, ranked.items[0].post.id);
+  assert_eq!(body_post.id, ranked.items[1].post.id);
+
+  let chinese = PostQuery {
+    community_id: Some(community.id),
+    search_term: Some("中文 搜索".into()),
+    sort: Some(PostSortType::Relevance),
+    ..Default::default()
+  }
+  .list(pool, &data.site, &data.local_site)
+  .await?;
+  assert_eq!(chinese.items.len(), 1);
+  assert_eq!(chinese_post.id, chinese.items[0].post.id);
+
+  let title_only = PostQuery {
+    community_id: Some(community.id),
+    search_term: Some("zebra".into()),
+    search_title_only: Some(true),
+    ..Default::default()
+  }
+  .list(pool, &data.site, &data.local_site)
+  .await?;
+  assert_eq!(title_only.items.len(), 1);
+  assert_eq!(title_post.id, title_only.items[0].post.id);
+
+  let page_post_1 = Post::create(pool, &make_post("page one", "pagetoken")).await?;
+  let page_post_2 = Post::create(pool, &make_post("page two", "pagetoken")).await?;
+  let page_post_3 = Post::create(pool, &make_post("page three", "pagetoken")).await?;
+
+  let mut seen = Vec::new();
+  let mut cursor = None;
+  loop {
+    let page = list_pagetoken(pool, data, community.id, cursor).await?;
+    assert_eq!(page.items.len(), 1);
+    seen.push(page.items[0].post.id);
+    if seen.len() == 3 {
+      let back = list_pagetoken(pool, data, community.id, page.prev_page).await?;
+      assert_eq!(back.items.len(), 1);
+      assert_eq!(seen[1], back.items[0].post.id);
+      break;
+    }
+    cursor = page.next_page;
+    assert!(cursor.is_some());
+  }
+  assert_eq!(vec![page_post_3.id, page_post_2.id, page_post_1.id], seen);
+
+  for post in [
+    title_post,
+    body_post,
+    chinese_post,
+    page_post_1,
+    page_post_2,
+    page_post_3,
+  ] {
+    Post::delete(pool, post.id).await?;
+  }
+  Community::delete(pool, community.id).await?;
+  Ok(())
+}
+
+#[test_context(Data)]
+#[tokio::test]
+#[serial]
+async fn search_respects_visibility_filters(data: &mut Data) -> LemmyResult<()> {
+  let pool = &data.pool();
+  let pool = &mut pool.into();
+  let make_post = |name: &str,
+                   creator: lemmy_db_schema_file::PersonId,
+                   nsfw: bool,
+                   community_id: lemmy_db_schema_file::newtypes::CommunityId| PostInsertForm {
+    origin_local_site_id: Some(data.local_site.id),
+    nsfw: Some(nsfw),
+    ..PostInsertForm::new(name.to_string(), creator, community_id)
+  };
+
+  let community = Community::create(
+    pool,
+    &CommunityInsertForm {
+      origin_local_site_id: Some(data.local_site.id),
+      ..CommunityInsertForm::new(data.instance.id, "vis_comm".into(), "pubkey".into())
+    },
+  )
+  .await?;
+  let public_post = Post::create(
+    pool,
+    &make_post("visneedle public", data.tegan.person.id, false, community.id),
+  )
+  .await?;
+  let nsfw_post = Post::create(
+    pool,
+    &make_post("visneedle nsfw", data.tegan.person.id, true, community.id),
+  )
+  .await?;
+  let deleted_post = Post::create(
+    pool,
+    &make_post("visneedle deleted", data.tegan.person.id, false, community.id),
+  )
+  .await?;
+  Post::update(
+    pool,
+    deleted_post.id,
+    &PostUpdateForm {
+      deleted: Some(true),
+      ..Default::default()
+    },
+  )
+  .await?;
+  let blocked_author_post = Post::create(
+    pool,
+    &make_post("visneedle blocked author", data.bot.person.id, false, community.id),
+  )
+  .await?;
+  PersonActions::block(pool, &PersonBlockForm::new(data.john.person.id, data.bot.person.id))
+    .await?;
+
+  let banned_community = Community::create(
+    pool,
+    &CommunityInsertForm {
+      origin_local_site_id: Some(data.local_site.id),
+      ..CommunityInsertForm::new(data.instance.id, "vis_banned".into(), "pubkey".into())
+    },
+  )
+  .await?;
+  let banned_post = Post::create(
+    pool,
+    &make_post(
+      "visneedle banned community",
+      data.tegan.person.id,
+      false,
+      banned_community.id,
+    ),
+  )
+  .await?;
+  CommunityBan::ban(
+    pool,
+    &CommunityBanForm::new(data.local_site.id, banned_community.id),
+  )
+  .await?;
+
+  let second_instance = Instance::read_or_create(pool, "vis-second.example").await?;
+  let second_site = Site::create(
+    pool,
+    &SiteUpsertForm::new("second site".into(), second_instance.id),
+  )
+  .await?;
+  let second_system = Person::create(
+    pool,
+    &PersonInsertForm::test_form(second_instance.id, "second_system"),
+  )
+  .await?;
+  let second_local_site = LocalSite::create(
+    pool,
+    &LocalSiteInsertForm::new(
+      second_site.id,
+      second_system.id,
+      second_instance.domain.clone(),
+    ),
+  )
+  .await?;
+  let remote_community = Community::create(
+    pool,
+    &CommunityInsertForm {
+      local: Some(false),
+      ap_id: Some(Url::parse("https://vis-second.example/c/vis_remote")?.into()),
+      origin_local_site_id: Some(second_local_site.id),
+      ..CommunityInsertForm::new(second_instance.id, "vis_remote".into(), "pubkey".into())
+    },
+  )
+  .await?;
+  let remote_post = Post::create(
+    pool,
+    &PostInsertForm {
+      local: Some(false),
+      ap_id: Some(Url::parse("https://vis-second.example/post/1")?.into()),
+      origin_local_site_id: Some(second_local_site.id),
+      ..PostInsertForm::new(
+        "visneedle remote".into(),
+        second_system.id,
+        remote_community.id,
+      )
+    },
+  )
+  .await?;
+  ensure_post_site(pool, second_local_site.id, remote_post.id).await?;
+
+  let results = PostQuery {
+    search_term: Some("visneedle".into()),
+    local_user: Some(&data.john.local_user),
+    show_nsfw: Some(false),
+    sort: Some(PostSortType::Relevance),
+    ..Default::default()
+  }
+  .list(pool, &data.site, &data.local_site)
+  .await?;
+  let ids: HashSet<PostId> = results.iter().map(|view| view.post.id).collect();
+  assert!(ids.contains(&public_post.id));
+  for id in [
+    nsfw_post.id,
+    deleted_post.id,
+    blocked_author_post.id,
+    banned_post.id,
+    remote_post.id,
+  ] {
+    assert!(!ids.contains(&id), "unexpected post {id:?}");
+  }
+
+  let with_nsfw = PostQuery {
+    search_term: Some("visneedle".into()),
+    local_user: Some(&data.john.local_user),
+    show_nsfw: Some(true),
+    sort: Some(PostSortType::Relevance),
+    ..Default::default()
+  }
+  .list(pool, &data.site, &data.local_site)
+  .await?;
+  let ids: HashSet<PostId> = with_nsfw.iter().map(|view| view.post.id).collect();
+  assert!(ids.contains(&nsfw_post.id));
+  for id in [
+    deleted_post.id,
+    blocked_author_post.id,
+    banned_post.id,
+    remote_post.id,
+  ] {
+    assert!(!ids.contains(&id), "unexpected post {id:?}");
+  }
+
+  for post in [public_post, nsfw_post, deleted_post, blocked_author_post] {
+    Post::delete(pool, post.id).await?;
+  }
+  Community::delete(pool, community.id).await?;
+  Post::delete(pool, banned_post.id).await?;
+  Community::delete(pool, banned_community.id).await?;
+  Instance::delete(pool, second_instance.id).await?;
   Ok(())
 }
 

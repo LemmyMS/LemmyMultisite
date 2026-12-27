@@ -38,6 +38,10 @@ pub struct Settings {
   /// Whether the site is available over TLS. Needs to be true for federation to work.
   #[default(true)]
   pub tls_enabled: bool,
+  /// Whether search queries use the full-text index. Set to false to fall back
+  /// to the legacy substring search path, for example while a backfill runs.
+  #[default(true)]
+  pub fulltext_search_enabled: bool,
   /// Set the URL for opentelemetry exports. If you do not have an opentelemetry collector, do not
   /// set this option
   #[doku(skip)]
@@ -331,5 +335,15 @@ mod s3_settings_tests {
     let resolved = resolve_s3_config(complete_config(), environment).unwrap();
 
     assert_eq!(resolved.endpoint, "http://s3.example.test");
+  }
+}
+
+#[cfg(test)]
+mod settings_tests {
+  use super::Settings;
+
+  #[test]
+  fn fulltext_search_enabled_defaults_true() {
+    assert!(Settings::default().fulltext_search_enabled);
   }
 }

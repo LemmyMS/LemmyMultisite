@@ -79,7 +79,7 @@ Stored as one polymorphic table:
 
 ```sql
 CREATE TYPE search_object_type AS ENUM
-  ('post', 'comment', 'community', 'person', 'multi_community');
+  ('Post', 'Comment', 'Community', 'Person', 'MultiCommunity');
 
 CREATE TABLE search_document (
   object_type       search_object_type NOT NULL,
@@ -87,31 +87,34 @@ CREATE TABLE search_document (
   language_id       integer,
   title_tokens      text NOT NULL DEFAULT '',
   body_tokens       text NOT NULL DEFAULT '',
-  title_tsv         tsvector GENERATED ALWAYS AS
-                      (to_tsvector('simple'::regconfig, title_tokens)) STORED,
-  tsv               tsvector GENERATED ALWAYS AS (
-                      setweight(to_tsvector('simple'::regconfig, title_tokens), 'A') ||
-                      setweight(to_tsvector('simple'::regconfig, body_tokens), 'B')
-                    ) STORED,
   tokenizer_version integer NOT NULL,
   updated_at        timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (object_type, object_id)
 );
-CREATE INDEX search_document_tsv_idx ON search_document USING gin (tsv);
+CREATE INDEX search_document_tsv_idx ON search_document USING gin (
+  (setweight(to_tsvector('simple'::regconfig, title_tokens), 'A') ||
+   setweight(to_tsvector('simple'::regconfig, body_tokens), 'B'))
+);
+CREATE INDEX search_document_title_tsv_idx ON search_document USING gin (
+  to_tsvector('simple'::regconfig, title_tokens)
+);
 ```
 
 Rationale:
 
-- Generated columns keep `tsvector` construction and weighting in Postgres.
-  `to_tsvector(regconfig, text)`, `setweight`, and `||` are immutable, which a
-  generated column requires. The one-argument `to_tsvector(text)` is stable and
-  cannot be used here.
-- `title_tsv` gives `title_only` matching without touching the body tokens.
-- A separate table avoids adding stored generated columns to the large
+- Expression indexes keep `tsvector` construction and weighting in Postgres
+  without adding `tsvector` columns that Diesel does not type natively. The
+  expressions are immutable, so Postgres maintains the GIN indexes, and the
+  same expressions appear in query filters and ranking.
+- The title expression index gives `title_only` matching without touching the
+  body tokens.
+- A separate table avoids changing the large
   `post` and `comment` tables, which would rewrite and lock them during
   migration and force changes to the Diesel `Post` and `Comment` structs.
-- A polymorphic key cannot carry a foreign key, so hard deletes remove the
-  index row explicitly, and the backfill command can reconcile orphans.
+- A polymorphic key cannot carry a foreign key, so `AFTER DELETE` triggers on
+  the five content tables remove index rows, including rows deleted through
+  foreign-key cascades. Hard-delete code paths also clear the row explicitly,
+  and the backfill command can reconcile orphans.
 
 Alternative: five per-type index tables. This would allow FK cascades and typed
 joins, but duplicates the migration, write hook, and query code for five
@@ -138,10 +141,10 @@ default. The Japanese and Korean dictionaries stay behind cargo features so a
 minimal build can drop them; when a feature is off, the script-aware n-gram
 fallback handles those runs.
 
-Query analysis uses the same analyzer. Terms from one contiguous query segment
-become a phrase with `<->`; whitespace-separated segments combine with `&`.
-Tokens are escaped before `to_tsquery`; raw input is never concatenated into a
-`tsquery` string.
+Query analysis uses the same analyzer. Dictionary-segmented terms combine with
+`&`, so word order does not affect matching. When the n-gram fallback is active,
+consecutive n-grams from one run become a phrase with `<->`. Tokens are escaped
+before `to_tsquery`; raw input is never concatenated into a `tsquery` string.
 
 Post bodies and comments are markdown. Strip markdown syntax and link targets
 before tokenizing so only visible text becomes terms. URL search stays on the
@@ -183,9 +186,11 @@ Sort options:
   `New`, `Old`, `Top`, `Hot`, and `Active`.
 - `PostSortType`, `CommentSortType`, `CommunitySortType`,
   `PersonSortType`, and `MultiCommunitySortType` each gain a `Relevance`
-  variant so list endpoints with `search_term` can request relevance.
-- A search term with no sort defaults to relevance. `Relevance` without a
-  search term maps to the content type's existing default sort.
+  variant, and the migration adds that value to the two persisted Postgres sort
+  enums. List endpoints with `search_term` use their existing `sort` field.
+- A search term with no sort selection defaults to relevance. A relevance
+  selection without a usable search term falls back to the content type default
+  (site or user default for posts and comments).
 
 `SearchType::All` keeps sorting each sub-list independently. The
 `to_single_cursor` and `from_single_cursor` packing in
@@ -255,4 +260,23 @@ fallback and for admin identifier lookups.
 4. Enable the full-text switch and verify search results and relevance order.
 5. Rollback: turn the switch off. Index tables can remain in place; dropping
    them later is a separate migration.
+
+## Verification notes
+
+`EXPLAIN ANALYZE` was run on the temporary test database with 20,000 synthetic
+`search_document` rows. The relevance query used the weighted tsvector
+expression and `ts_rank_cd` fixed-point expression from the implementation:
+
+- Direct relevance query: bitmap index scan on `idx_search_document_tsv`,
+  1,000 matching rows, top-N sort, execution time 14.5 ms.
+- Correlated `EXISTS` filter plus ranking subquery (matching the query builder
+  shape): hash semi-join from a 20,000-row outer set to the GIN-selected
+  `search_document` rows, then primary-key index lookups for the 1,000 matches
+  to compute rank; execution time 21.9 ms.
+
+The expression GIN index was used in both plans. Relevance pagination and
+visibility filters were verified with database tests in `lemmy_db_schema`,
+`lemmy_db_views_post`, `lemmy_db_views_comment`, `lemmy_db_views_community`,
+`lemmy_db_views_person`, `lemmy_db_views_person_saved_combined`, and
+`lemmy_api_utils`.
 

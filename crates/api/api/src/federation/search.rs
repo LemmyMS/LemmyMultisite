@@ -10,9 +10,9 @@ use lemmy_api_utils::{
 };
 use lemmy_db_schema::{
   CommunitySortType, MultiCommunityListingType, MultiCommunitySortType, PersonListingType,
-  PersonSortType, SearchType,
+  PersonSortType, SearchSortType, SearchType,
 };
-use lemmy_db_schema_file::enums::{CommentSortType, ListingType};
+use lemmy_db_schema_file::enums::{CommentSortType, ListingType, PostSortType};
 use lemmy_db_views_comment::impls::CommentQuery;
 use lemmy_db_views_community::impls::{CommunityQuery, MultiCommunityQuery};
 use lemmy_db_views_local_user::LocalUserView;
@@ -49,6 +49,42 @@ pub async fn search(
 
   let search_term = Some(data.search_term);
   let search_type = data.type_.unwrap_or_default();
+  let search_sort = data.sort.unwrap_or_default();
+  let post_sort = match search_sort {
+    SearchSortType::Relevance => PostSortType::Relevance,
+    SearchSortType::New => PostSortType::New,
+    SearchSortType::Old => PostSortType::Old,
+    SearchSortType::Top => PostSortType::Top,
+    SearchSortType::Hot => PostSortType::Hot,
+    SearchSortType::Active => PostSortType::Active,
+  };
+  let comment_sort = match search_sort {
+    SearchSortType::Relevance => CommentSortType::Relevance,
+    SearchSortType::New => CommentSortType::New,
+    SearchSortType::Old => CommentSortType::Old,
+    SearchSortType::Top => CommentSortType::Top,
+    SearchSortType::Hot | SearchSortType::Active => CommentSortType::Hot,
+  };
+  let community_sort = match search_sort {
+    SearchSortType::Relevance => CommunitySortType::Relevance,
+    SearchSortType::New => CommunitySortType::New,
+    SearchSortType::Old => CommunitySortType::Old,
+    SearchSortType::Hot => CommunitySortType::Hot,
+    SearchSortType::Active => CommunitySortType::ActiveMonthly,
+    SearchSortType::Top => CommunitySortType::default(),
+  };
+  let person_sort = match search_sort {
+    SearchSortType::Relevance => PersonSortType::Relevance,
+    SearchSortType::New => PersonSortType::New,
+    SearchSortType::Old => PersonSortType::Old,
+    _ => PersonSortType::default(),
+  };
+  let multi_community_sort = match search_sort {
+    SearchSortType::Relevance => MultiCommunitySortType::Relevance,
+    SearchSortType::New => MultiCommunitySortType::New,
+    SearchSortType::Old => MultiCommunitySortType::Old,
+    _ => MultiCommunitySortType::default(),
+  };
   let listing_type = Some(ListingType::All);
   let search_title_only = data.title_only;
   let time_range_seconds = data.time_range_seconds;
@@ -81,6 +117,7 @@ pub async fn search(
     search_title_only,
     local_user,
     listing_type,
+    sort: Some(post_sort),
     community_id,
     creator_id,
     time_range_seconds,
@@ -97,10 +134,10 @@ pub async fn search(
     search_term: search_term.clone(),
     local_user,
     listing_type,
+    sort: Some(comment_sort),
     community_id,
     creator_id,
     time_range_seconds,
-    sort: Some(CommentSortType::New),
     page_cursor: page_cursors[1].clone(),
     limit,
     ..Default::default()
@@ -114,7 +151,7 @@ pub async fn search(
     local_user,
     listing_type: Some(PersonListingType::All),
     community_id: None,
-    sort: Some(PersonSortType::New),
+    sort: Some(person_sort),
     page_cursor: page_cursors[2].clone(),
     limit,
   }
@@ -128,7 +165,7 @@ pub async fn search(
     listing_type,
     time_range_seconds,
     show_nsfw,
-    sort: Some(CommunitySortType::New),
+    sort: Some(community_sort),
     page_cursor: page_cursors[3].clone(),
     limit,
     ..Default::default()
@@ -143,7 +180,7 @@ pub async fn search(
     local_user,
     time_range_seconds,
     listing_type: Some(MultiCommunityListingType::All),
-    sort: Some(MultiCommunitySortType::New),
+    sort: Some(multi_community_sort),
     page_cursor: page_cursors[4].clone(),
     limit,
     ..Default::default()

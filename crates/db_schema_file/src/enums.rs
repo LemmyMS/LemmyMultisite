@@ -25,6 +25,7 @@ pub enum PostSortType {
   NewComments,
   Controversial,
   Scaled,
+  Relevance,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -45,6 +46,7 @@ pub enum CommentSortType {
   New,
   Old,
   Controversial,
+  Relevance,
 }
 
 #[derive(Display, Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -466,4 +468,24 @@ pub enum ModlogKind {
   ModWarnComment,
   ModWarnPost,
   AdminBanCommunity,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "full", derive(DbEnum))]
+#[cfg_attr(
+  feature = "full",
+  ExistingTypePath = "crate::schema::sql_types::SearchObjectType"
+)]
+#[cfg_attr(feature = "full", DbValueStyle = "verbatim")]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-rs", ts(export))]
+/// The type of content stored in the full-text search index.
+pub enum SearchObjectType {
+  #[default]
+  Post,
+  Comment,
+  Community,
+  Person,
+  MultiCommunity,
 }

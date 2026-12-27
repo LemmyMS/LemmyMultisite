@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use crate::source::search::SearchDocument;
 use diesel::{
   ExpressionMethods, JoinOnDsl, OptionalExtension, QueryDsl, dsl::exists, insert_into, select,
   update,
@@ -6,6 +7,7 @@ use diesel::{
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use lemmy_db_schema_file::{
   PersonId,
+  enums::SearchObjectType,
   newtypes::{
     CommentId, CommentReportId, CommunityId, CommunityReportId, LocalSiteId, MultiCommunityId,
     PostId, PostReportId, PrivateMessageId, PrivateMessageReportId, ReportCombinedId,
@@ -58,6 +60,7 @@ pub async fn delete_post_for_site(
       .get_result::<crate::source::post::Post>(conn)
       .await
       .with_lemmy_type(LemmyErrorType::NotFound)?;
+      SearchDocument::delete_for_object(&mut conn.into(), SearchObjectType::Post, id.0).await?;
       Ok(())
     })
     .await
@@ -85,6 +88,7 @@ pub async fn delete_comment_for_site(
       .get_result::<crate::source::comment::Comment>(conn)
       .await
       .with_lemmy_type(LemmyErrorType::NotFound)?;
+      SearchDocument::delete_for_object(&mut conn.into(), SearchObjectType::Comment, id.0).await?;
       Ok(())
     })
     .await
@@ -112,6 +116,7 @@ pub async fn delete_community_for_site(
       .get_result::<crate::source::community::Community>(conn)
       .await
       .with_lemmy_type(LemmyErrorType::NotFound)?;
+      SearchDocument::delete_for_object(&mut conn.into(), SearchObjectType::Community, id.0).await?;
       Ok(())
     })
     .await

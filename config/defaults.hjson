@@ -74,6 +74,8 @@
   port: 8536
   # Whether the site is available over TLS. Needs to be true for federation to work.
   tls_enabled: true
+  # Whether search queries use the full-text index. Set to false to fall back to substring search.
+  fulltext_search_enabled: true
   federation: {
     # Limit to the number of concurrent outgoing federation requests per target instance.
     # Set this to a higher value than 1 (e.g. 6) only if you have a huge instance (>10 activities

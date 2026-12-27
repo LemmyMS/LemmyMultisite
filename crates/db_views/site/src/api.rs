@@ -3,7 +3,7 @@ use crate::{ResolveObjectView, SiteView};
 use activitypub_federation::protocol::helpers::deserialize_skip_error;
 use ipnet::IpNet;
 use lemmy_db_schema::{
-  SearchType,
+  SearchSortType, SearchType,
   source::{
     comment::Comment,
     community::Community,
@@ -804,6 +804,8 @@ pub struct Search {
   pub creator_id: Option<PersonId>,
   pub creator_username: Option<String>,
   pub type_: Option<SearchType>,
+  /// Sort order for search results. Defaults to relevance.
+  pub sort: Option<SearchSortType>,
   /// Filter to within a given time range, in seconds.
   /// IE 60 would give results for the past minute.
   pub time_range_seconds: Option<i32>,

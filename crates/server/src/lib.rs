@@ -15,9 +15,12 @@ use lemmy_apub::collections::fetch_community_collections;
 use lemmy_apub_activities::handle_outgoing_activities;
 use lemmy_apub_objects::objects::community::FETCH_COMMUNITY_COLLECTIONS;
 use lemmy_apub_send::{Opts, SendManager};
-use lemmy_db_schema::source::{installation_admin::InstallationAdmin, secret::Secret};
+use lemmy_db_schema::source::{
+  installation_admin::InstallationAdmin, search::SearchDocument, secret::Secret,
+};
+use lemmy_db_schema_file::enums::SearchObjectType;
 use lemmy_db_views_site::SiteView;
-use lemmy_diesel_utils::connection::build_db_pool;
+use lemmy_diesel_utils::connection::{DbPool, build_db_pool};
 use lemmy_routes::{
   feeds,
   middleware::{
@@ -121,6 +124,18 @@ enum CmdSubcommand {
     #[arg(long, default_value_t = 1)]
     number: u64,
   },
+  /// Backfill the full-text search index for existing content, then exit.
+  BackfillSearchIndex {
+    /// Number of rows to process per batch.
+    #[arg(long, default_value_t = 500)]
+    batch_size: i64,
+    /// Reindex rows even if they already have the current tokenizer version.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+    /// Comma-separated object types to index: post, comment, community, person, multi_community.
+    #[arg(long, value_delimiter = ',')]
+    object_types: Vec<String>,
+  },
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -133,32 +148,78 @@ enum MigrationSubcommand {
 
 /// Placing the main function in lib.rs allows other crates to import it and embed Lemmy
 pub async fn start_lemmy_server(args: CmdArgs) -> LemmyResult<()> {
-  if let Some(CmdSubcommand::Migration {
-    subcommand,
-    all,
-    number,
-  }) = args.subcommand
-  {
-    let mut options = match subcommand {
-      MigrationSubcommand::Run => lemmy_diesel_utils::schema_setup::Options::default().run(),
-      MigrationSubcommand::Revert => lemmy_diesel_utils::schema_setup::Options::default().revert(),
+  match args.subcommand {
+    Some(CmdSubcommand::Migration {
+      subcommand,
+      all,
+      number,
+    }) => {
+      let mut options = match subcommand {
+        MigrationSubcommand::Run => lemmy_diesel_utils::schema_setup::Options::default().run(),
+        MigrationSubcommand::Revert => {
+          lemmy_diesel_utils::schema_setup::Options::default().revert()
+        }
+      }
+      .print_output();
+
+      if !all {
+        options = options.limit(number);
+      }
+
+      lemmy_diesel_utils::schema_setup::run(options, &SETTINGS.get_database_url_with_options()?)?;
+
+      #[cfg(debug_assertions)]
+      if all && subcommand == MigrationSubcommand::Run {
+        println!(
+          "Warning: you probably want this command instead, which requires less crates to be compiled: cargo run --package lemmy_diesel_utils"
+        );
+      }
+
+      return Ok(());
     }
-    .print_output();
-
-    if !all {
-      options = options.limit(number);
+    Some(CmdSubcommand::BackfillSearchIndex {
+      batch_size,
+      force,
+      object_types,
+    }) => {
+      let pool = build_db_pool()?;
+      let mut db_pool: DbPool<'_> = (&pool).into();
+      let objects = if object_types.is_empty() {
+        vec![
+          SearchObjectType::Post,
+          SearchObjectType::Comment,
+          SearchObjectType::Community,
+          SearchObjectType::Person,
+          SearchObjectType::MultiCommunity,
+        ]
+      } else {
+        object_types
+          .iter()
+          .map(|name| match name.to_ascii_lowercase().as_str() {
+            "post" | "posts" => Ok(SearchObjectType::Post),
+            "comment" | "comments" => Ok(SearchObjectType::Comment),
+            "community" | "communities" => Ok(SearchObjectType::Community),
+            "person" | "persons" | "users" => Ok(SearchObjectType::Person),
+            "multi_community" | "multi-community" | "multi_communities" => {
+              Ok(SearchObjectType::MultiCommunity)
+            }
+            other => Err(LemmyErrorType::Unknown(format!("Unknown object type: {other}")).into()),
+          })
+          .collect::<LemmyResult<Vec<_>>>()?
+      };
+      for object_type in objects {
+        let (indexed, skipped) = SearchDocument::backfill_object_type(
+          &mut db_pool,
+          object_type,
+          batch_size,
+          force,
+        )
+        .await?;
+        println!("{object_type:?}: indexed {indexed}, skipped {skipped}");
+      }
+      return Ok(());
     }
-
-    lemmy_diesel_utils::schema_setup::run(options, &SETTINGS.get_database_url_with_options()?)?;
-
-    #[cfg(debug_assertions)]
-    if all && subcommand == MigrationSubcommand::Run {
-      println!(
-        "Warning: you probably want this command instead, which requires less crates to be compiled: cargo run --package lemmy_diesel_utils"
-      );
-    }
-
-    return Ok(());
+    None => {}
   }
 
   // Print version number to log

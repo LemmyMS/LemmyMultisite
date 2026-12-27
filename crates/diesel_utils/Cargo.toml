@@ -35,6 +35,8 @@ full = [
   "webpki-roots",
   "i-love-jesus",
   "lemmy_utils/full",
+  "lemmy_search",
+  "lemmy_db_schema_file",
   "diesel",
   "activitypub_federation",
   "serde_urlencoded",
@@ -67,6 +69,8 @@ rustls = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 i-love-jesus = { workspace = true, optional = true }
 lemmy_utils = { workspace = true, features = ["full"], optional = true }
+lemmy_search = { workspace = true, optional = true }
+lemmy_db_schema_file = { workspace = true, features = ["full"], optional = true }
 serde_urlencoded = { version = "0.7.1", optional = true }
 base64 = { workspace = true, optional = true }
 serde_with = { workspace = true }

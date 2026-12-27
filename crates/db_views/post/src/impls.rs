@@ -32,7 +32,7 @@ use lemmy_db_schema::{
 };
 use lemmy_db_schema_file::{
   InstanceId, PersonId,
-  enums::{ImageMode, ListingType, PostSortType},
+  enums::{ImageMode, ListingType, PostSortType, SearchObjectType},
   joins::{
     creator_community_actions_join, creator_community_instance_actions_join,
     creator_home_instance_actions_join, creator_local_instance_actions_join,
@@ -51,7 +51,9 @@ use lemmy_diesel_utils::{
   dburl::DbUrl,
   pagination::{
     CursorData, PagedResponse, PaginationCursor, PaginationCursorConversion, paginate_response,
+    paginate_response_with,
   },
+  search::{fulltext_query, load_search_ranks},
   traits::Crud,
   utils::{CoalesceKey, Commented, fuzzy_search, now, seconds_to_pg_interval},
 };
@@ -544,6 +546,11 @@ impl PostQuery<'_> {
 
     let limit = limit_fetch(self.limit, None)?;
     let my_person_id = self.local_user.person_id();
+    let fulltext_query = self
+      .search_term
+      .as_deref()
+      .filter(|_| !self.search_url_only.unwrap_or_default())
+      .and_then(fulltext_query);
 
     let mut query = PostView::joins(my_person_id, site.instance_id)
       .inner_join(
@@ -625,23 +632,32 @@ impl PostQuery<'_> {
     }
 
     // The search term
-    if let Some(search_term) = self.search_term {
-      let searcher = fuzzy_search(&search_term);
-
-      let name_or_title_filter = post::name.ilike(searcher.clone());
-
-      // A url / cross-post search
-      query = if self.search_url_only.unwrap_or_default() {
-        // Parse and normalize the url, removing tracking parameters (same logic which is used
-        // when creating a new post).
-        let normalized_url = Url::parse(&search_term).map(|u| clean_url(&u).to_string())?;
-
-        query.filter(post::url.eq(normalized_url))
-      } else if self.search_title_only.unwrap_or_default() {
-        query.filter(name_or_title_filter)
+    if let Some(search_term) = self.search_term.as_deref() {
+      if let Some(tsquery) = &fulltext_query {
+        query = query.filter(lemmy_diesel_utils::search_match_filter!(
+          "Post",
+          "post.id",
+          tsquery.clone(),
+          self.search_title_only.unwrap_or_default()
+        ));
       } else {
-        let body_or_description_filter = post::body.ilike(searcher.clone());
-        query.filter(name_or_title_filter.or(body_or_description_filter))
+        let searcher = fuzzy_search(search_term);
+
+        let name_or_title_filter = post::name.ilike(searcher.clone());
+
+        // A url / cross-post search
+        query = if self.search_url_only.unwrap_or_default() {
+          // Parse and normalize the url, removing tracking parameters (same logic which is used
+          // when creating a new post).
+          let normalized_url = Url::parse(search_term).map(|u| clean_url(&u).to_string())?;
+
+          query.filter(post::url.eq(normalized_url))
+        } else if self.search_title_only.unwrap_or_default() {
+          query.filter(name_or_title_filter)
+        } else {
+          let body_or_description_filter = post::body.ilike(searcher.clone());
+          query.filter(name_or_title_filter.or(body_or_description_filter))
+        }
       }
     }
 
@@ -731,62 +747,105 @@ impl PostQuery<'_> {
       query = query.filter(tags.eq(tag_id));
     }
 
-    // Only sort by ascending for Old
-    let sort = self.sort.unwrap_or(PostSortType::Hot);
-    let sort_direction = asc_if(sort == PostSortType::Old);
-
-    // Featured local posts are site-scoped, so this order must be part of the base query.
-    if sort != PostSortType::New && sort != PostSortType::Old && community_ids.is_none() {
-      query = query.order_by(post_site::featured.desc());
-    }
-    let mut pq = PostView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
-
-    // featured posts first
-    // Don't do for new / old sorts
-    // Only sort by featured_community if there's a single community.
-    // Multi-communities / subscribed views should not show featured communities on the top.
-    if sort != PostSortType::New
-      && sort != PostSortType::Old
-      && community_ids.as_ref().map(std::vec::Vec::len) == Some(1)
-    {
-      pq = pq.then_order_by(key::featured_community);
-    }
-
-    // then use the main sort
-    pq = match sort {
-      PostSortType::Active => pq.then_order_by(key::hot_rank_active),
-      PostSortType::Hot => pq.then_order_by(key::hot_rank),
-      PostSortType::Scaled => pq.then_order_by(key::scaled_rank),
-      PostSortType::Controversial => pq.then_order_by(key::controversy_rank),
-      PostSortType::New | PostSortType::Old => pq.then_order_by(key::published_at),
-      PostSortType::NewComments => {
-        pq.then_order_by(CoalesceKey(key::newest_comment_time_at, key::published_at))
+    let fallback_sort = {
+      let sort = self
+        .local_user
+        .map(|u| u.default_post_sort_type)
+        .unwrap_or(local_site.default_post_sort_type);
+      if sort == PostSortType::Relevance {
+        PostSortType::Hot
+      } else {
+        sort
       }
-      PostSortType::MostComments => pq.then_order_by(key::comments),
-      PostSortType::Top => pq.then_order_by(key::score),
     };
-
-    // use publish as fallback. especially useful for hot rank which reaches zero after some days.
-    // necessary because old posts can be fetched over federation and inserted with high post id
-    pq = match sort {
-      // A second time-based sort would not be very useful
-      PostSortType::New | PostSortType::Old | PostSortType::NewComments => pq,
-      _ => pq.then_order_by(key::published_at),
+    let sort = match self.sort.unwrap_or(PostSortType::Hot) {
+      PostSortType::Relevance if fulltext_query.is_none() => fallback_sort,
+      sort => sort,
     };
+    let relevance_sort = fulltext_query.is_some()
+      && (self.sort == Some(PostSortType::Relevance)
+        || (self.sort.is_none() && self.search_term.is_some()));
 
-    // finally use unique post id as tie breaker
-    pq = pq.then_order_by(key::id);
-
-    // Convert to as_query to be able to use in commented.
-    let query = pq.as_query();
-
-    debug!("Post View Query: {:?}", debug_query::<Pg, _>(&query));
+    let mut res = if relevance_sort {
+      let tsquery = fulltext_query.clone().unwrap_or_default();
+      let mut back = false;
+      if let Some(cursor) = &self.page_cursor {
+        let (rank, id, cursor_back) = cursor.decode_search_cursor()?;
+        back = cursor_back;
+        let op = if back { ">" } else { "<" };
+        query = query.filter(lemmy_diesel_utils::search_cursor_filter!(
+          "Post",
+          "post.id",
+          tsquery.clone(),
+          op,
+          rank,
+          id
+        ));
+      }
+      query = if back {
+        query
+          .order_by(lemmy_diesel_utils::search_rank_expr!(
+            "Post",
+            "post.id",
+            tsquery.clone()
+          ))
+          .then_order_by(post::id)
+      } else {
+        query
+          .order_by(diesel::ExpressionMethods::desc(
+            lemmy_diesel_utils::search_rank_expr!("Post", "post.id", tsquery.clone()),
+          ))
+          .then_order_by(post::id.desc())
+      };
+      let conn = &mut get_conn(pool).await?;
+      let mut loaded = Commented::new(query)
+        .text("PostQuery::list")
+        .load::<PostView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?;
+      if back {
+        loaded.reverse();
+      }
+      loaded
+    } else {
+      let sort_direction = asc_if(sort == PostSortType::Old);
+      if sort != PostSortType::New && sort != PostSortType::Old && community_ids.is_none() {
+        query = query.order_by(post_site::featured.desc());
+      }
+      let mut pq = PostView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
+      if sort != PostSortType::New
+        && sort != PostSortType::Old
+        && community_ids.as_ref().map(std::vec::Vec::len) == Some(1)
+      {
+        pq = pq.then_order_by(key::featured_community);
+      }
+      pq = match sort {
+        PostSortType::Active => pq.then_order_by(key::hot_rank_active),
+        PostSortType::Hot | PostSortType::Relevance => pq.then_order_by(key::hot_rank),
+        PostSortType::Scaled => pq.then_order_by(key::scaled_rank),
+        PostSortType::Controversial => pq.then_order_by(key::controversy_rank),
+        PostSortType::New | PostSortType::Old => pq.then_order_by(key::published_at),
+        PostSortType::NewComments => {
+          pq.then_order_by(CoalesceKey(key::newest_comment_time_at, key::published_at))
+        }
+        PostSortType::MostComments => pq.then_order_by(key::comments),
+        PostSortType::Top => pq.then_order_by(key::score),
+      };
+      pq = match sort {
+        PostSortType::New | PostSortType::Old | PostSortType::NewComments => pq,
+        _ => pq.then_order_by(key::published_at),
+      };
+      pq = pq.then_order_by(key::id);
+      let query = pq.as_query();
+      debug!("Post View Query: {:?}", debug_query::<Pg, _>(&query));
+      let conn = &mut get_conn(pool).await?;
+      Commented::new(query)
+        .text("PostQuery::list")
+        .load::<PostView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?
+    };
     let conn = &mut get_conn(pool).await?;
-    let mut res = Commented::new(query)
-      .text("PostQuery::list")
-      .load::<PostView>(conn)
-      .await
-      .with_lemmy_type(LemmyErrorType::NotFound)?;
     let post_ids: Vec<PostId> = res.iter().map(|view| view.post.id).collect();
     let site_state: Vec<(PostId, bool, bool, bool)> = post_site::table
       .filter(post_site::local_site_id.eq(local_site.id))
@@ -829,6 +888,23 @@ impl PostQuery<'_> {
         alias,
       );
     }
-    paginate_response(res, limit, self.page_cursor)
+    if relevance_sort {
+      let tsquery = fulltext_query.as_deref().unwrap_or_default();
+      let mut ids = Vec::new();
+      if let Some((first, _)) = res.split_first() {
+        ids.push(first.post.id.0);
+      }
+      if let Some((last, _)) = res.split_last() {
+        ids.push(last.post.id.0);
+      }
+      let ranks = load_search_ranks(conn, SearchObjectType::Post, &ids, tsquery).await?;
+      paginate_response_with(res, limit, self.page_cursor, |view| {
+        let id = view.post.id.0;
+        let rank = ranks.get(&id).copied().unwrap_or_default();
+        CursorData::new_plain(format!("{rank},{id}"))
+      })
+    } else {
+      paginate_response(res, limit, self.page_cursor)
+    }
   }
 }

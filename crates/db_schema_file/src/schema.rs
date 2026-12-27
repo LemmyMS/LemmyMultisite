@@ -70,6 +70,10 @@ pub mod sql_types {
   pub struct ScreenedIpAction;
 
   #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+  #[diesel(postgres_type(name = "search_object_type"))]
+  pub struct SearchObjectType;
+
+  #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
   #[diesel(postgres_type(name = "tag_color_enum"))]
   pub struct TagColorEnum;
 
@@ -1403,6 +1407,21 @@ diesel::table! {
         attempts -> Int4,
         last_attempt_at -> Nullable<Timestamptz>,
         last_error -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SearchObjectType;
+
+    search_document (object_type, object_id) {
+        object_type -> SearchObjectType,
+        object_id -> Int4,
+        language_id -> Nullable<Int4>,
+        title_tokens -> Text,
+        body_tokens -> Text,
+        tokenizer_version -> Int4,
+        updated_at -> Timestamptz,
     }
 }
 

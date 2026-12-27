@@ -37,6 +37,7 @@ full = [
   "i-love-jesus",
   "lemmy_db_schema_file/full",
   "lemmy_diesel_utils/full",
+  "lemmy_search",
 ]
 ts-rs = ["dep:ts-rs"]
 
@@ -53,6 +54,7 @@ serde_json = { workspace = true, optional = true }
 lemmy_utils = { workspace = true, optional = true }
 lemmy_db_schema_file = { workspace = true }
 lemmy_diesel_utils = { workspace = true }
+lemmy_search = { workspace = true, optional = true }
 bcrypt = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }

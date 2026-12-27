@@ -17,18 +17,23 @@ use lemmy_db_schema::{
 };
 use lemmy_db_schema_file::{
   InstanceId, PersonId,
+  enums::SearchObjectType,
   joins::{
     creator_home_instance_actions_join, creator_local_instance_actions_join,
     my_person_actions_join, person_community_actions_join,
   },
   newtypes::CommunityId,
-  schema::{community_actions, local_site, local_user, person, person_site, site},
+  schema::{
+    community_actions, local_site, local_user, person, person_site, site,
+  },
 };
 use lemmy_diesel_utils::{
   connection::{DbPool, get_conn},
   pagination::{
     CursorData, PagedResponse, PaginationCursor, PaginationCursorConversion, paginate_response,
+    paginate_response_with,
   },
+  search::{fulltext_query, load_search_ranks},
   traits::Crud,
   utils::fuzzy_search,
 };
@@ -148,6 +153,7 @@ impl PersonQuery<'_> {
   ) -> LemmyResult<PagedResponse<PersonView>> {
     use PersonSortType::*;
     let limit = limit_fetch(self.limit, None)?;
+    let fulltext_query = self.search_term.as_deref().and_then(fulltext_query);
 
     let mut query = PersonView::joins(
       self.local_user.person_id(),
@@ -180,42 +186,114 @@ impl PersonQuery<'_> {
     }
 
     // The search term
-    if let Some(search_term) = self.search_term {
-      let searcher = fuzzy_search(&search_term);
-
-      let name_or_title_filter = person::name
-        .ilike(searcher.clone())
-        // Also include the ap_id to allow for instance searching
-        .or(person::ap_id.ilike(searcher.clone()))
-        .or(person::display_name.ilike(searcher.clone()));
-
-      query = if self.search_title_only.unwrap_or_default() {
-        query.filter(name_or_title_filter)
+    if let Some(search_term) = self.search_term.as_deref() {
+      if let Some(tsquery) = &fulltext_query {
+        query = query.filter(lemmy_diesel_utils::search_match_filter!(
+          "Person",
+          "person.id",
+          tsquery.clone(),
+          self.search_title_only.unwrap_or_default()
+        ));
       } else {
-        let body_or_description_filter = person::bio.ilike(searcher.clone());
-        query.filter(name_or_title_filter.or(body_or_description_filter))
+        let searcher = fuzzy_search(search_term);
+
+        let name_or_title_filter = person::name
+          .ilike(searcher.clone())
+          // Also include the ap_id to allow for instance searching
+          .or(person::ap_id.ilike(searcher.clone()))
+          .or(person::display_name.ilike(searcher.clone()));
+
+        query = if self.search_title_only.unwrap_or_default() {
+          query.filter(name_or_title_filter)
+        } else {
+          let body_or_description_filter = person::bio.ilike(searcher.clone());
+          query.filter(name_or_title_filter.or(body_or_description_filter))
+        }
       }
     }
 
-    // Only sort by ascending for Old
-    let sort = self.sort.unwrap_or_default();
-    let sort_direction = asc_if(sort == Old);
-
-    let mut pq = PersonView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
-    pq = match self.sort.unwrap_or_default() {
-      New | Old => pq.then_order_by(key::published_at),
-      PostScore => pq.then_order_by(key::post_score),
-      CommentScore => pq.then_order_by(key::comment_score),
-    }
-    // Tie breaker
-    .then_order_by(key::id);
-
+    let sort = match self.sort.unwrap_or_default() {
+      Relevance if fulltext_query.is_none() => PersonSortType::default(),
+      sort => sort,
+    };
+    let relevance_sort = fulltext_query.is_some()
+      && (self.sort == Some(Relevance)
+        || (self.sort.is_none() && self.search_term.is_some()));
+    let res = if relevance_sort {
+      let tsquery = fulltext_query.clone().unwrap_or_default();
+      let mut back = false;
+      if let Some(cursor) = &self.page_cursor {
+        let (rank, id, cursor_back) = cursor.decode_search_cursor()?;
+        back = cursor_back;
+        let op = if back { ">" } else { "<" };
+        query = query.filter(lemmy_diesel_utils::search_cursor_filter!(
+          "Person",
+          "person.id",
+          tsquery.clone(),
+          op,
+          rank,
+          id
+        ));
+      }
+      query = if back {
+        query
+          .order_by(lemmy_diesel_utils::search_rank_expr!(
+            "Person",
+            "person.id",
+            tsquery.clone()
+          ))
+          .then_order_by(person::id)
+      } else {
+        query
+          .order_by(diesel::ExpressionMethods::desc(
+            lemmy_diesel_utils::search_rank_expr!("Person", "person.id", tsquery.clone()),
+          ))
+          .then_order_by(person::id.desc())
+      };
+      let conn = &mut get_conn(pool).await?;
+      let mut loaded = query
+        .load::<PersonView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?;
+      if back {
+        loaded.reverse();
+      }
+      loaded
+    } else {
+      let sort_direction = asc_if(sort == Old);
+      let mut pq = PersonView::paginate(query, &self.page_cursor, sort_direction, pool).await?;
+      pq = match sort {
+        New | Old => pq.then_order_by(key::published_at),
+        PostScore => pq.then_order_by(key::post_score),
+        CommentScore => pq.then_order_by(key::comment_score),
+        Relevance => pq.then_order_by(key::published_at),
+      }
+      .then_order_by(key::id);
+      let conn = &mut get_conn(pool).await?;
+      pq
+        .load::<PersonView>(conn)
+        .await
+        .with_lemmy_type(LemmyErrorType::NotFound)?
+    };
     let conn = &mut get_conn(pool).await?;
-    let res = pq
-      .load::<PersonView>(conn)
-      .await
-      .with_lemmy_type(LemmyErrorType::NotFound)?;
-    paginate_response(res, limit, self.page_cursor)
+    if relevance_sort {
+      let tsquery = fulltext_query.as_deref().unwrap_or_default();
+      let mut ids = Vec::new();
+      if let Some((first, _)) = res.split_first() {
+        ids.push(first.person.id.0);
+      }
+      if let Some((last, _)) = res.split_last() {
+        ids.push(last.person.id.0);
+      }
+      let ranks = load_search_ranks(conn, SearchObjectType::Person, &ids, tsquery).await?;
+      paginate_response_with(res, limit, self.page_cursor, |view| {
+        let id = view.person.id.0;
+        let rank = ranks.get(&id).copied().unwrap_or_default();
+        CursorData::new_plain(format!("{rank},{id}"))
+      })
+    } else {
+      paginate_response(res, limit, self.page_cursor)
+    }
   }
 }
 
@@ -482,6 +560,49 @@ mod tests {
     cleanup(data, pool).await?;
 
     Ok(())
+  }
+
+  #[tokio::test]
+  #[serial]
+  async fn search_fulltext() -> LemmyResult<()> {
+    let pool = &build_db_pool_for_tests();
+    let pool = &mut pool.into();
+    let data = init_data(pool).await?;
+    Person::update(
+      pool,
+      data.alice.id,
+      &PersonUpdateForm {
+        display_name: Some(Some("Special Display".into())),
+        bio: Some(Some("specialbio 中文简介".into())),
+        ..Default::default()
+      },
+    )
+    .await?;
+
+    let search = |term: &str, title_only: bool| PersonQuery {
+      search_term: Some(term.to_string()),
+      search_title_only: Some(title_only),
+      listing_type: Some(PersonListingType::All),
+      sort: Some(PersonSortType::Relevance),
+      ..Default::default()
+    };
+
+    let res = search("specialbio", false)
+      .list(&data.site, pool)
+      .await?;
+    assert_length!(1, res);
+    assert_eq!(data.alice.id, res[0].person.id);
+
+    let chinese = search("中文简介", false)
+      .list(&data.site, pool)
+      .await?;
+    assert!(chinese.iter().any(|v| v.person.id == data.alice.id));
+
+    let title_only = search("中文简介", true)
+      .list(&data.site, pool)
+      .await?;
+    assert!(title_only.is_empty());
+    cleanup(data, pool).await
   }
 
   #[tokio::test]
