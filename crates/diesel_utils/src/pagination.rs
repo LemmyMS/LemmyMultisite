@@ -278,7 +278,11 @@ where
 
 /// Add prev/next cursors to query results using a custom cursor builder.
 #[cfg(feature = "full")]
-pub fn paginate_response_with<T, F>(
+pub fn paginate_response_with<
+  #[cfg(feature = "ts-rs")] T: ts_rs::TS,
+  #[cfg(not(feature = "ts-rs"))] T,
+  F,
+>(
   data: Vec<T>,
   limit: i64,
   request_cursor: Option<PaginationCursor>,
