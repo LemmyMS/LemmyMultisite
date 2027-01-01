@@ -42,16 +42,21 @@ pub(crate) fn phrase_query(terms: &[String]) -> Option<String> {
     .map(String::as_str)
     .filter(|term| !term.is_empty())
     .collect();
-  if terms.is_empty() {
-    None
-  } else {
-    Some(
-      terms
-        .iter()
-        .map(|term| escape_term(term))
-        .collect::<Vec<_>>()
-        .join(" <-> "),
-    )
+  match terms.as_slice() {
+    [] => None,
+    [term] => Some(escape_term(term)),
+    _ => {
+      // Keep phrases within one field. Titles have weight A in the combined vector
+      // and the default weight D in the title-only GIN index.
+      let phrase = |weight: &str| {
+        terms
+          .iter()
+          .map(|term| format!("{}:{weight}", escape_term(term)))
+          .collect::<Vec<_>>()
+          .join(" <-> ")
+      };
+      Some(format!("({} | {})", phrase("AD"), phrase("B")))
+    }
   }
 }
 
@@ -77,7 +82,9 @@ mod tests {
     let terms = vec!["中文".to_string(), "文搜".to_string(), "搜索".to_string()];
     assert_eq!(
       phrase_query(&terms),
-      Some("'中文' <-> '文搜' <-> '搜索'".to_string())
+      Some(
+        "('中文':AD <-> '文搜':AD <-> '搜索':AD | '中文':B <-> '文搜':B <-> '搜索':B)".to_string()
+      )
     );
   }
 }

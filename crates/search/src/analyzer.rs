@@ -23,11 +23,17 @@ impl AnalyzerRegistry {
   /// script detector cannot decide.
   pub fn index_tokens_with_hint(&self, text: &str, language_hint: Option<&str>) -> Vec<String> {
     let normalized = normalize_text(text);
-    if requires_fallback(&normalized) || hint_requires_fallback(language_hint) {
-      fallback_index_tokens(&normalized)
-    } else {
-      charabia_tokens(&normalized)
+    let mut tokens = Vec::new();
+    for run in script_runs(&normalized) {
+      if run.starts_with(is_han) {
+        tokens.extend(run.chars().map(|c| c.to_string()));
+      } else if requires_fallback(run) || hint_requires_fallback(language_hint) {
+        tokens.extend(fallback_index_tokens(run));
+      } else {
+        tokens.extend(charabia_tokens(run));
+      }
     }
+    tokens
   }
 
   pub fn index_field(&self, text: &str) -> String {
@@ -41,13 +47,61 @@ impl AnalyzerRegistry {
   /// Build a tsquery string from a user search term.
   pub fn build_tsquery(&self, query: &str) -> Option<String> {
     let normalized = normalize_text(query);
-    if requires_fallback(&normalized) {
-      fallback_query(&normalized)
+    let mut groups = Vec::new();
+    for run in script_runs(&normalized) {
+      if run.starts_with(is_han) {
+        let words = han_words(run);
+        for word in words {
+          let chars: Vec<_> = word.chars().map(|c| c.to_string()).collect();
+          if let Some(phrase) = phrase_query(&chars) {
+            groups.push(phrase);
+          }
+        }
+      } else {
+        let query = if requires_fallback(run) {
+          fallback_query(run)
+        } else {
+          and_query(&charabia_tokens(run))
+        };
+        groups.extend(query);
+      }
+    }
+    (!groups.is_empty()).then(|| groups.join(" & "))
+  }
+}
+
+fn script_runs(mut text: &str) -> impl Iterator<Item = &str> {
+  std::iter::from_fn(move || {
+    let han = is_han(text.chars().next()?);
+    let end = text.find(|c| is_han(c) != han).unwrap_or(text.len());
+    let (run, rest) = text.split_at(end);
+    text = rest;
+    Some(run)
+  })
+}
+
+fn han_words(run: &str) -> Vec<String> {
+  if !cfg!(feature = "chinese") {
+    return vec![run.to_owned()];
+  }
+  let mut words = Vec::new();
+  let mut singles = String::new();
+  // Use the original span: a lemma may change simplified Han into traditional Han.
+  for token in run.tokenize() {
+    let word = &run[token.byte_start..token.byte_end];
+    if word.chars().count() == 1 {
+      singles.push_str(word);
     } else {
-      let terms = charabia_tokens(&normalized);
-      and_query(&terms)
+      if !singles.is_empty() {
+        words.push(std::mem::take(&mut singles));
+      }
+      words.push(word.to_owned());
     }
   }
+  if !singles.is_empty() {
+    words.push(singles);
+  }
+  words
 }
 
 fn charabia_tokens(normalized: &str) -> Vec<String> {
@@ -255,10 +309,31 @@ mod tests {
     let analyzer = analyzer();
     let content = analyzer.index_tokens("支持中文全文搜索");
     let query = analyzer.build_tsquery("中文搜索").unwrap();
-    assert!(content.iter().any(|t| t == "中文"), "{content:?}");
-    assert!(content.iter().any(|t| t == "搜索"), "{content:?}");
-    assert!(query.contains("中文"), "{query}");
-    assert!(query.contains("搜索"), "{query}");
+    assert_eq!(content.join(" "), "支 持 中 文 全 文 搜 索");
+    if cfg!(feature = "chinese") {
+      assert_eq!(
+        query,
+        "('中':AD <-> '文':AD | '中':B <-> '文':B) & ('搜':AD <-> '索':AD | '搜':B <-> '索':B)"
+      );
+    }
+  }
+
+  #[test]
+  fn han_names_match_across_script_boundaries() {
+    let analyzer = analyzer();
+    for hint in [None, Some("zh-Hans"), Some("ja")] {
+      let tokens = analyzer.index_tokens_with_hint("御坂0x4e21新人报道", hint);
+      assert_eq!(&tokens[..2], ["御", "坂"]);
+    }
+    assert_eq!(
+      analyzer.build_tsquery("御坂").unwrap(),
+      "('御':AD <-> '坂':AD | '御':B <-> '坂':B)"
+    );
+    assert_eq!(analyzer.build_tsquery("御").unwrap(), "'御'");
+    assert_eq!(
+      analyzer.build_tsquery("替换").unwrap(),
+      "('替':AD <-> '换':AD | '替':B <-> '换':B)"
+    );
   }
 
   #[test]
@@ -266,7 +341,7 @@ mod tests {
     let analyzer = analyzer();
     let content = analyzer.index_field("搜索中文");
     let query = analyzer.build_tsquery("中文 搜索").unwrap();
-    assert!(query.contains("中文") && query.contains("搜索"), "{query}");
+    assert!(query.contains("中") && query.contains("搜"), "{query}");
     assert!(!content.is_empty());
   }
 
@@ -275,7 +350,7 @@ mod tests {
     let analyzer = analyzer();
     let content = analyzer.index_field("ＡＢＣ中文");
     assert!(content.contains("abc"), "{content}");
-    assert!(content.contains("中文"), "{content}");
+    assert!(content.contains("中 文"), "{content}");
   }
 
   #[test]
@@ -298,7 +373,7 @@ mod tests {
   fn language_hint_is_accepted() {
     let analyzer = analyzer();
     let tokens = analyzer.index_tokens_with_hint("支持中文全文搜索", Some("zh-Hans"));
-    assert!(tokens.iter().any(|t| t == "中文"), "{tokens:?}");
+    assert!(tokens.iter().any(|t| t == "中"), "{tokens:?}");
   }
 
   #[test]

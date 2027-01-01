@@ -50,6 +50,14 @@ normalization rules without bumping the version.
 
 ## Rollout and rollback
 
+Tokenizer version 2 stores individual Han characters. Run the normal backfill
+after upgrading from version 1. It resumes by skipping entries already at
+version 2. Until it finishes, older entries may miss Han searches.
+
+Keyword searches for posts and comments include communities hidden from
+aggregate feeds when the viewer has access. Private communities still require
+accepted membership, moderator access or administrator access.
+
 For an existing installation:
 
 1. Deploy the new code with `fulltext_search_enabled: false`.
@@ -60,6 +68,11 @@ To roll back, set `fulltext_search_enabled: false` and restart. The index table
 and its triggers can stay in place; no schema downgrade is needed.
 
 ## Language coverage
+
+Han characters are indexed individually. With Chinese segmentation enabled,
+a query such as `中文搜索` requires both `中文` and `搜索`. Each word matches
+consecutive characters within a field. Without Chinese segmentation, each
+uninterrupted Han run matches as a phrase. Use spaces to separate keywords.
 
 Chinese, Japanese, Korean, and several other scripts are enabled in the default
 build through `charabia` segmenters and dictionaries. Scripts without a compiled

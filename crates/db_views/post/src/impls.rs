@@ -610,7 +610,9 @@ impl PostQuery<'_> {
     {
       query = query.filter(filter_unlisted_or_followed());
     }
-    if self.community_id.is_none()
+    // A keyword search can include communities hidden from aggregate feeds.
+    if self.search_term.as_deref().is_none_or(|term| term.trim().is_empty())
+      && self.community_id.is_none()
       && self.multi_community_id.is_none()
       && (listing_type == ListingType::All || listing_type == ListingType::Local)
     {

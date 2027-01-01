@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 /// Version of the analyzer behavior. Bump this when tokenization changes so the
 /// backfill knows which rows need to be reindexed.
-pub const TOKENIZER_VERSION: i32 = 1;
+pub const TOKENIZER_VERSION: i32 = 2;
 
 static DEFAULT_ANALYZER: LazyLock<AnalyzerRegistry> = LazyLock::new(AnalyzerRegistry::new);
 

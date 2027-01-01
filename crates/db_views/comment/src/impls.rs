@@ -274,7 +274,12 @@ impl CommentQuery<'_> {
     {
       query = query.filter(filter_unlisted_or_followed());
     }
-    if self.community_id.is_none()
+    // A keyword search can include communities hidden from aggregate feeds.
+    if self
+      .search_term
+      .as_deref()
+      .is_none_or(|term| term.trim().is_empty())
+      && self.community_id.is_none()
       && self.post_id.is_none()
       && self.parent_path.is_none()
       && (listing_type == ListingType::All || listing_type == ListingType::Local)
@@ -1189,6 +1194,32 @@ mod tests {
         .any(|c| c.comment.id == data.comment_0.id)
     );
 
+    let check_search = async |pool: &mut DbPool<'_>,
+                              local_user: Option<&LocalUser>,
+                              term: &str,
+                              expected: bool|
+           -> LemmyResult<()> {
+      for listing_type in [ListingType::All, ListingType::Local] {
+        let results = CommentQuery {
+          listing_type: Some(listing_type),
+          search_term: Some(term.into()),
+          local_user,
+          ..Default::default()
+        }
+        .list(pool, &data.site, &data.local_site)
+        .await?;
+        assert_eq!(
+          results
+            .iter()
+            .any(|view| view.comment.id == data.comment_0.id),
+          expected
+        );
+      }
+      Ok(())
+    };
+
+    check_search(pool, None, "Comment 0", true).await?;
+    check_search(pool, None, "   ", false).await?;
     let community_comments = CommentQuery {
       community_id: Some(data.community.id),
       ..Default::default()
@@ -1236,6 +1267,8 @@ mod tests {
     .await?;
     assert!(non_follower_comments.is_empty());
 
+    check_search(pool, None, "Comment 0", false).await?;
+    check_search(pool, Some(&data.holly.local_user), "Comment 0", false).await?;
     CommunityActions::follow(
       pool,
       &CommunityFollowerForm::new(
@@ -1254,6 +1287,7 @@ mod tests {
     .await?;
     assert!(pending_follower_comments.is_empty());
 
+    check_search(pool, Some(&data.holly.local_user), "Comment 0", false).await?;
     CommunityActions::follow(
       pool,
       &CommunityFollowerForm::new(
@@ -1286,6 +1320,7 @@ mod tests {
       .await?;
       assert!(!comments.iter().any(|c| c.comment.id == data.comment_0.id));
     }
+    check_search(pool, Some(&data.holly.local_user), "Comment 0", true).await?;
     let subscribed_comments = CommentQuery {
       listing_type: Some(ListingType::Subscribed),
       local_user: Some(&data.holly.local_user),

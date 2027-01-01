@@ -365,7 +365,7 @@ mod tests {
       Some("hello world"),
     )
     .await?;
-    assert!(first.title_tokens.contains("中文"));
+    assert!(first.title_tokens.contains("中 文"));
     assert!(first.body_tokens.contains("hello"));
     assert_eq!(first.tokenizer_version, TOKENIZER_VERSION);
 
@@ -380,7 +380,7 @@ mod tests {
     .await?;
     assert!(updated.title_tokens.contains("new"));
     assert!(updated.title_tokens.contains("title"));
-    assert!(!updated.title_tokens.contains("中文"));
+    assert!(!updated.title_tokens.contains("中 文"));
     assert_ne!(updated.body_tokens, first.body_tokens);
 
     let query = lemmy_search::build_tsquery("替换").expect("tsquery");
@@ -651,7 +651,7 @@ mod tests {
     let post = Post::create(
       pool,
       &PostInsertForm::new(
-        "backfill test title".to_string(),
+        "backfill 御坂".to_string(),
         data.person.id,
         community.id,
       ),
@@ -669,7 +669,7 @@ mod tests {
     {
       let conn = &mut get_conn(pool).await?;
       diesel::sql_query(
-        "UPDATE search_document SET tokenizer_version = 0, updated_at = '2000-01-01' \
+        "UPDATE search_document SET tokenizer_version = 1, title_tokens = 'backfill 御坂', updated_at = '2000-01-01' \
          WHERE object_type = 'Post' AND object_id = $1",
       )
       .bind::<diesel::sql_types::Integer, _>(post.id.0)
@@ -681,6 +681,7 @@ mod tests {
       .await?
       .expect("reindexed post");
     assert_eq!(doc_stale.tokenizer_version, TOKENIZER_VERSION);
+    assert_eq!(doc_stale.title_tokens, "backfill 御 坂");
     assert_ne!(doc_stale.updated_at, doc.updated_at);
 
     {

@@ -11,3 +11,6 @@ pub mod read_person;
 pub mod resolve_object;
 pub mod search;
 pub mod user_settings_backup;
+
+#[cfg(test)]
+mod search_tests;

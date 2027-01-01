@@ -4,7 +4,7 @@ Searching for 御坂 returned no posts. Post 64 has the title 御坂0x4e21新人
 
 ## What Changes
 
-Use consistent Han character boundaries for indexing and querying. Match consecutive characters in order, even inside names. Rebuild stale entries through the existing backfill.
+Use consistent Han character boundaries for indexing and querying. Match each word in order, even inside names. Separate query words may occur apart. Rebuild stale entries through the existing backfill.
 
 ## Capabilities
 
@@ -19,3 +19,5 @@ None.
 ## Impact
 
 The shared Rust analyzer affects all five indexed content types. Operators must refresh existing indexes after upgrading.
+
+Explicit post and comment searches include accessible communities hidden from aggregate feeds.

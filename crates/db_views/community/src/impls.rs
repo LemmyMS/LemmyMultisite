@@ -725,46 +725,32 @@ mod tests {
     let tom_form = PersonInsertForm::test_form(instance.id, "tom");
     let tom = Person::create(pool, &tom_form).await?;
 
-    let multi_1_form = MultiCommunityInsertForm::new(
+    let mut multi_1_form = MultiCommunityInsertForm::new(
       tegan_local_user.person_id,
       instance.id,
       "multi1".to_string(),
       String::new(),
     );
+    multi_1_form.origin_local_site_id = Some(local_site.id);
     let multi_1 = MultiCommunity::create(pool, &multi_1_form).await?;
 
-    let multi_2_form =
+    let mut multi_2_form =
       MultiCommunityInsertForm::new(tom.id, tom.instance_id, "multi2".to_string(), String::new());
+    multi_2_form.origin_local_site_id = Some(local_site.id);
     let multi_2 = MultiCommunity::create(pool, &multi_2_form).await?;
 
+    let community_form = |name: &str| CommunityInsertForm {
+      origin_local_site_id: Some(local_site.id),
+      ..CommunityInsertForm::new(instance.id, name.to_string(), "pubkey".to_string())
+    };
     let communities = [
-      Community::create(
-        pool,
-        &CommunityInsertForm::new(
-          instance.id,
-          "test_community_1".to_string(),
-          "pubkey".to_string(),
-        ),
-      )
-      .await?,
-      Community::create(
-        pool,
-        &CommunityInsertForm::new(
-          instance.id,
-          "test_community_2".to_string(),
-          "pubkey".to_string(),
-        ),
-      )
-      .await?,
+      Community::create(pool, &community_form("test_community_1")).await?,
+      Community::create(pool, &community_form("test_community_2")).await?,
       Community::create(
         pool,
         &CommunityInsertForm {
           sidebar: Some("sidebar here".to_string()),
-          ..CommunityInsertForm::new(
-            instance.id,
-            "test_community_3".to_string(),
-            "pubkey".to_string(),
-          )
+          ..community_form("test_community_3")
         },
       )
       .await?,

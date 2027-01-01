@@ -1413,6 +1413,32 @@ async fn post_listings_home_hidden_visibility(data: &mut Data) -> LemmyResult<()
   assert!(!local_posts.iter().any(|p| p.post.id == data.post.id));
   assert!(local_posts.iter().any(|p| p.post.id == ordinary_post.id));
 
+  let check_search = async |pool: &mut DbPool<'_>,
+                            local_user: Option<&LocalUser>,
+                            term: &str,
+                            expected: bool|
+         -> LemmyResult<()> {
+    for listing_type in [ListingType::All, ListingType::Local] {
+      let results = PostQuery {
+        listing_type: Some(listing_type),
+        search_term: Some(term.into()),
+        local_user,
+        ..Default::default()
+      }
+      .list(pool, &data.site, &data.local_site)
+      .await?;
+      assert_eq!(
+        results
+          .iter()
+          .any(|view| view.post.id == data.post_with_tags.id),
+        expected
+      );
+    }
+    Ok(())
+  };
+
+  check_search(pool, None, "post with tags", true).await?;
+  check_search(pool, None, "   ", false).await?;
   let community_posts = PostQuery {
     community_id: Some(data.community.id),
     ..data.default_post_query()
@@ -1488,6 +1514,8 @@ async fn post_listings_home_hidden_visibility(data: &mut Data) -> LemmyResult<()
     .is_err()
   );
 
+  check_search(pool, None, "post with tags", false).await?;
+  check_search(pool, Some(&data.bot.local_user), "post with tags", false).await?;
   CommunityActions::follow(
     pool,
     &CommunityFollowerForm::new(
@@ -1509,6 +1537,7 @@ async fn post_listings_home_hidden_visibility(data: &mut Data) -> LemmyResult<()
     .is_err()
   );
 
+  check_search(pool, Some(&data.bot.local_user), "post with tags", false).await?;
   CommunityActions::follow(
     pool,
     &CommunityFollowerForm::new(
@@ -1528,6 +1557,7 @@ async fn post_listings_home_hidden_visibility(data: &mut Data) -> LemmyResult<()
     .await?;
     assert!(!posts.iter().any(|p| p.post.id == data.post.id));
   }
+  check_search(pool, Some(&data.bot.local_user), "post with tags", true).await?;
   let subscribed_posts = PostQuery {
     listing_type: Some(ListingType::Subscribed),
     local_user: Some(&data.bot.local_user),
@@ -3099,6 +3129,28 @@ async fn search_relevance_pagination_and_chinese(data: &mut Data) -> LemmyResult
   )
   .await?;
 
+  let name_match = Post::create(pool, &make_post("御坂0x4e21新人报道", "plain")).await?;
+  let body_match = Post::create(pool, &make_post("plain", "御坂們")).await?;
+  let split_match = Post::create(pool, &make_post("御", "坂")).await?;
+  let separated = Post::create(pool, &make_post("御美坂", "plain")).await?;
+  for title_only in [false, true] {
+    let matches = PostQuery {
+      community_id: Some(community.id),
+      search_term: Some("御坂".into()),
+      search_title_only: Some(title_only),
+      sort: Some(PostSortType::Relevance),
+      ..Default::default()
+    }
+    .list(pool, &data.site, &data.local_site)
+    .await?;
+    let ids: Vec<_> = matches.items.iter().map(|view| view.post.id).collect();
+    if title_only {
+      assert_eq!(ids, [name_match.id]);
+    } else {
+      assert_eq!(ids, [name_match.id, body_match.id]);
+    }
+  }
+
   let ranked = PostQuery {
     community_id: Some(community.id),
     search_term: Some("zebra".into()),
@@ -3113,7 +3165,7 @@ async fn search_relevance_pagination_and_chinese(data: &mut Data) -> LemmyResult
 
   let chinese = PostQuery {
     community_id: Some(community.id),
-    search_term: Some("中文 搜索".into()),
+    search_term: Some("中文搜索".into()),
     sort: Some(PostSortType::Relevance),
     ..Default::default()
   }
@@ -3158,6 +3210,10 @@ async fn search_relevance_pagination_and_chinese(data: &mut Data) -> LemmyResult
     title_post,
     body_post,
     chinese_post,
+    name_match,
+    body_match,
+    split_match,
+    separated,
     page_post_1,
     page_post_2,
     page_post_3,
